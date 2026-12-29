@@ -1,0 +1,478 @@
+---
+- name: Create DMZ patching reporting tables
+  hosts: localhost
+  connection: local
+  gather_facts: false
+
+  vars:
+    db_host: "104.196.221.184"
+    db_port: 5432
+    db_name: "reporting"
+    db_user: "postgres"
+    db_password: "Reporting@123"
+    db_ssl_mode: "require"
+
+  module_defaults:
+    community.postgresql.postgresql_query:
+      login_host: "{{ db_host }}"
+      login_port: "{{ db_port }}"
+      login_db: "{{ db_name }}"
+      login_user: "{{ db_user }}"
+      login_password: "{{ db_password }}"
+      ssl_mode: "{{ db_ssl_mode }}"
+
+  tasks:
+
+    # =====================================================
+    # VALIDATE DATABASE CONNECTIVITY
+    # =====================================================
+
+    - name: Validate database password
+      ansible.builtin.assert:
+        that:
+          - db_password | length > 0
+        fail_msg: "Database password is not configured."
+      no_log: true
+
+    - name: Check PostgreSQL port connectivity
+      ansible.builtin.wait_for:
+        host: "{{ db_host }}"
+        port: "{{ db_port }}"
+        timeout: 15
+        state: started
+
+    - name: Validate PostgreSQL authentication
+      community.postgresql.postgresql_query:
+        query: "SELECT current_database(), current_user;"
+      register: db_connection
+      no_log: true
+
+    - name: Display database connection status
+      ansible.builtin.debug:
+        msg: "Successfully connected to PostgreSQL database {{ db_name }}."
+
+
+    # =====================================================
+    # CREATE MAIN TABLE
+    # =====================================================
+
+    - name: Create dmz_servers_patching table
+      community.postgresql.postgresql_query:
+        query: |
+          CREATE TABLE IF NOT EXISTS public.dmz_servers_patching (
+
+              id BIGSERIAL PRIMARY KEY,
+
+              last_checked_time TIMESTAMPTZ
+                  NOT NULL DEFAULT NOW(),
+
+              server_name VARCHAR(255) NOT NULL,
+              application_name VARCHAR(255) NOT NULL,
+              environment VARCHAR(50) NOT NULL,
+
+              os_family VARCHAR(50),
+              os_name VARCHAR(100),
+              os_version VARCHAR(100),
+
+              current_stage VARCHAR(50)
+                  NOT NULL DEFAULT 'Scheduled',
+
+              patching_status VARCHAR(30)
+                  NOT NULL DEFAULT 'Pending',
+
+              remarks TEXT,
+
+              precheck_status VARCHAR(30)
+                  NOT NULL DEFAULT 'Pending',
+
+              postcheck_status VARCHAR(30)
+                  NOT NULL DEFAULT 'Pending',
+
+              reboot_status VARCHAR(30)
+                  NOT NULL DEFAULT 'Pending',
+
+              patching_start_time TIMESTAMPTZ,
+              patching_end_time TIMESTAMPTZ,
+
+              change_request_id VARCHAR(100),
+
+              CONSTRAINT chk_dmz_os_family
+                  CHECK (
+                      os_family IN ('Linux', 'Windows')
+                  ),
+
+              CONSTRAINT chk_dmz_patching_status
+                  CHECK (
+                      patching_status IN (
+                          'Pending',
+                          'In Progress',
+                          'Success',
+                          'Failure',
+                          'Skipped',
+                          'Unreachable'
+                      )
+                  ),
+
+              CONSTRAINT chk_dmz_precheck_status
+                  CHECK (
+                      precheck_status IN (
+                          'Pending',
+                          'In Progress',
+                          'Success',
+                          'Failure',
+                          'Skipped'
+                      )
+                  ),
+
+              CONSTRAINT chk_dmz_postcheck_status
+                  CHECK (
+                      postcheck_status IN (
+                          'Pending',
+                          'In Progress',
+                          'Success',
+                          'Failure',
+                          'Skipped'
+                      )
+                  ),
+
+              CONSTRAINT chk_dmz_reboot_status
+                  CHECK (
+                      reboot_status IN (
+                          'Pending',
+                          'In Progress',
+                          'Success',
+                          'Failure',
+                          'Skipped',
+                          'Not Required'
+                      )
+                  )
+          );
+      no_log: true
+
+
+    # =====================================================
+    # CREATE LOGS TABLE
+    # =====================================================
+
+    - name: Create dmz_servers_patching_logs table
+      community.postgresql.postgresql_query:
+        query: |
+          CREATE TABLE IF NOT EXISTS public.dmz_servers_patching_logs (
+
+              log_id BIGSERIAL PRIMARY KEY,
+
+              patching_id BIGINT NOT NULL,
+
+              last_checked_time TIMESTAMPTZ
+                  NOT NULL DEFAULT NOW(),
+
+              server_name VARCHAR(255) NOT NULL,
+              application_name VARCHAR(255) NOT NULL,
+              environment VARCHAR(50) NOT NULL,
+
+              os_family VARCHAR(50),
+              os_name VARCHAR(100),
+              os_version VARCHAR(100),
+
+              current_stage VARCHAR(50),
+              patching_status VARCHAR(30),
+
+              remarks TEXT,
+
+              precheck_status VARCHAR(30),
+              postcheck_status VARCHAR(30),
+              reboot_status VARCHAR(30),
+
+              patching_start_time TIMESTAMPTZ,
+              patching_end_time TIMESTAMPTZ,
+
+              change_request_id VARCHAR(100),
+
+              CONSTRAINT fk_dmz_patching_id
+                  FOREIGN KEY (patching_id)
+                  REFERENCES public.dmz_servers_patching(id)
+                  ON DELETE RESTRICT
+          );
+      no_log: true
+
+
+    # =====================================================
+    # VALIDATE TABLE COLUMN COUNTS
+    # =====================================================
+
+    - name: Validate reporting table structures
+      community.postgresql.postgresql_query:
+        query: |
+          SELECT
+              table_name,
+              COUNT(*) AS column_count
+          FROM information_schema.columns
+          WHERE table_schema = 'public'
+          AND table_name IN (
+              'dmz_servers_patching',
+              'dmz_servers_patching_logs'
+          )
+          GROUP BY table_name
+          ORDER BY table_name;
+      register: table_validation
+      no_log: true
+
+    - name: Confirm both tables have expected column counts
+      ansible.builtin.assert:
+        that:
+          - table_validation.query_result | length == 2
+          - table_validation.query_result[0].table_name == 'dmz_servers_patching'
+          - table_validation.query_result[0].column_count | int == 17
+          - table_validation.query_result[1].table_name == 'dmz_servers_patching_logs'
+          - table_validation.query_result[1].column_count | int == 18
+        success_msg: "Main and logs table column counts validated."
+        fail_msg: "Existing table structure does not match the expected design."
+
+
+    # =====================================================
+    # CREATE INDEXES
+    # =====================================================
+
+    - name: Create main and logs table indexes
+      community.postgresql.postgresql_query:
+        query:
+
+          - |
+            CREATE INDEX IF NOT EXISTS idx_dmz_server_name
+            ON public.dmz_servers_patching(server_name);
+
+          - |
+            CREATE INDEX IF NOT EXISTS idx_dmz_application_name
+            ON public.dmz_servers_patching(application_name);
+
+          - |
+            CREATE INDEX IF NOT EXISTS idx_dmz_patching_status
+            ON public.dmz_servers_patching(patching_status);
+
+          - |
+            CREATE INDEX IF NOT EXISTS idx_dmz_checked_time
+            ON public.dmz_servers_patching(last_checked_time);
+
+          - |
+            CREATE INDEX IF NOT EXISTS idx_dmz_change_request
+            ON public.dmz_servers_patching(change_request_id);
+
+          - |
+            CREATE INDEX IF NOT EXISTS idx_dmz_logs_patching_id
+            ON public.dmz_servers_patching_logs(patching_id);
+
+          - |
+            CREATE INDEX IF NOT EXISTS idx_dmz_logs_server_name
+            ON public.dmz_servers_patching_logs(server_name);
+
+          - |
+            CREATE INDEX IF NOT EXISTS idx_dmz_logs_checked_time
+            ON public.dmz_servers_patching_logs(last_checked_time);
+
+      no_log: true
+
+
+    # =====================================================
+    # CREATE TIMESTAMP FUNCTION AND TRIGGER
+    # =====================================================
+
+    - name: Create automatic timestamp function and trigger
+      community.postgresql.postgresql_query:
+        query:
+
+          - |
+            CREATE OR REPLACE FUNCTION public.dmz_update_checked_time()
+            RETURNS TRIGGER AS $$
+
+            BEGIN
+
+                NEW.last_checked_time := clock_timestamp();
+
+                RETURN NEW;
+
+            END;
+
+            $$ LANGUAGE plpgsql;
+
+          - |
+            DROP TRIGGER IF EXISTS trg_dmz_update_checked_time
+            ON public.dmz_servers_patching;
+
+          - |
+            CREATE TRIGGER trg_dmz_update_checked_time
+
+            BEFORE UPDATE
+            ON public.dmz_servers_patching
+
+            FOR EACH ROW
+
+            EXECUTE FUNCTION public.dmz_update_checked_time();
+
+      no_log: true
+
+
+    # =====================================================
+    # CREATE AUTOMATIC LOGGING FUNCTION AND TRIGGER
+    # =====================================================
+
+    - name: Create automatic historical logging function and trigger
+      community.postgresql.postgresql_query:
+        query:
+
+          - |
+            CREATE OR REPLACE FUNCTION public.dmz_insert_patching_log()
+            RETURNS TRIGGER AS $$
+
+            BEGIN
+
+                -- Ignore updates when only the timestamp changes.
+
+                IF TG_OP = 'UPDATE' THEN
+
+                    IF (to_jsonb(NEW) - 'last_checked_time')
+                        IS NOT DISTINCT FROM
+                       (to_jsonb(OLD) - 'last_checked_time')
+                    THEN
+
+                        RETURN NEW;
+
+                    END IF;
+
+                END IF;
+
+
+                -- Insert current main table snapshot into logs.
+
+                INSERT INTO public.dmz_servers_patching_logs (
+
+                    patching_id,
+                    last_checked_time,
+
+                    server_name,
+                    application_name,
+                    environment,
+
+                    os_family,
+                    os_name,
+                    os_version,
+
+                    current_stage,
+                    patching_status,
+
+                    remarks,
+
+                    precheck_status,
+                    postcheck_status,
+                    reboot_status,
+
+                    patching_start_time,
+                    patching_end_time,
+
+                    change_request_id
+
+                )
+
+                VALUES (
+
+                    NEW.id,
+                    NEW.last_checked_time,
+
+                    NEW.server_name,
+                    NEW.application_name,
+                    NEW.environment,
+
+                    NEW.os_family,
+                    NEW.os_name,
+                    NEW.os_version,
+
+                    NEW.current_stage,
+                    NEW.patching_status,
+
+                    NEW.remarks,
+
+                    NEW.precheck_status,
+                    NEW.postcheck_status,
+                    NEW.reboot_status,
+
+                    NEW.patching_start_time,
+                    NEW.patching_end_time,
+
+                    NEW.change_request_id
+
+                );
+
+                RETURN NEW;
+
+            END;
+
+            $$ LANGUAGE plpgsql;
+
+          - |
+            DROP TRIGGER IF EXISTS trg_dmz_patching_logs
+            ON public.dmz_servers_patching;
+
+          - |
+            CREATE TRIGGER trg_dmz_patching_logs
+
+            AFTER INSERT OR UPDATE
+            ON public.dmz_servers_patching
+
+            FOR EACH ROW
+
+            EXECUTE FUNCTION public.dmz_insert_patching_log();
+
+      no_log: true
+
+
+    # =====================================================
+    # VALIDATE DATABASE TRIGGERS
+    # =====================================================
+
+    - name: Validate database triggers
+      community.postgresql.postgresql_query:
+        query: |
+          SELECT
+              tgname AS trigger_name,
+              tgenabled AS enabled
+          FROM pg_trigger
+          WHERE tgrelid =
+              'public.dmz_servers_patching'::regclass
+          AND NOT tgisinternal
+          AND tgname IN (
+              'trg_dmz_update_checked_time',
+              'trg_dmz_patching_logs'
+          )
+          AND tgenabled IN ('O', 'A')
+          ORDER BY tgname;
+      register: trigger_validation
+      no_log: true
+
+    - name: Confirm both triggers are enabled
+      ansible.builtin.assert:
+        that:
+          - trigger_validation.query_result | length == 2
+        success_msg: "Both PostgreSQL triggers are enabled."
+        fail_msg: "One or more PostgreSQL triggers are missing or disabled."
+
+
+    # =====================================================
+    # DISPLAY FINAL RESULTS
+    # =====================================================
+
+    - name: Display created tables
+      ansible.builtin.debug:
+        var: table_validation.query_result
+
+    - name: Display configured triggers
+      ansible.builtin.debug:
+        var: trigger_validation.query_result
+
+    - name: Display completion status
+      ansible.builtin.debug:
+        msg:
+          - "Database setup completed successfully."
+          - "Database: {{ db_name }}"
+          - "Main table: dmz_servers_patching"
+          - "Logs table: dmz_servers_patching_logs"
+          - "Automatic timestamp update: Enabled"
+          - "Automatic historical logging: Enabled"

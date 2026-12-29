@@ -1,0 +1,31 @@
+---
+patching_become_method: sudo
+
+patching_reboot_timeout: 900
+patching_connection_timeout: 300
+
+patching_log_path: "/tmp/linux_patching"
+
+# =====================================================
+# Database Precheck Configuration
+# =====================================================
+
+patching_precheck_stage: "Pre Check"
+
+patching_checkpoint_map:
+  os_name: "os name"
+  os_version: "os version"
+  kernel_version: "kernel version"
+  uptime: "uptime check"
+  package_manager: "package manager"
+
+# Update this with the actual final precheck checkpoint
+patching_precheck_completion: "precheck completed"
+
+patching_required_checkpoints:
+  - "dns resolution"
+  - "ssh connection"
+  - "sudo access"
+
+patching_excluded_checkpoints:
+  - "python interpreter check"

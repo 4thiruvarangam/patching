@@ -1,0 +1,96 @@
+---
+- name: Linux system identification and validation
+  hosts: localhost
+  gather_facts: false
+  become: true
+
+  vars:
+    supported_os:
+      - RedHat
+      - SLES
+      - Debian
+
+    check_phase: pre
+
+    report_base_path: /var/tmp/patching_reports
+
+    report_path: "{{ report_base_path }}/{{ run_id }}"
+
+  tasks:
+
+    - name: Validate input parameters
+      ansible.builtin.assert:
+        that:
+          - check_phase in ['pre', 'post']
+          - run_id is defined
+          - run_id | default('') | length > 0
+          - (run_id | default('')) is match('^[A-Za-z0-9_-]+$')
+        fail_msg: "Provide a valid check_phase and run_id"
+
+    - name: Gather minimum system facts
+      ansible.builtin.setup:
+        gather_subset:
+          - "!all"
+          - "!min"
+          - distribution
+          - platform
+
+    - name: Collect system uptime
+      ansible.builtin.slurp:
+        src: /proc/uptime
+      register: system_uptime
+
+    - name: Convert uptime to seconds
+      ansible.builtin.set_fact:
+        system_uptime_seconds: >-
+          {{ (system_uptime.content | b64decode).split()[0]
+             | float | int }}
+
+    - name: Collect system identification results
+      ansible.builtin.set_fact:
+        system_check:
+          hostname: "{{ ansible_facts.hostname }}"
+          check_phase: "{{ check_phase }}"
+
+          system_identification:
+            os_distribution: "{{ ansible_facts.distribution }}"
+            os_version: "{{ ansible_facts.distribution_version }}"
+            supported_os: >-
+              {{ ansible_facts.distribution in supported_os }}
+            kernel_version: "{{ ansible_facts.kernel }}"
+            uptime_seconds: "{{ system_uptime_seconds | int }}"
+
+    - name: Create report directory
+      ansible.builtin.file:
+        path: "{{ report_path }}/{{ check_phase }}check"
+        state: directory
+        mode: "0700"
+      delegate_to: localhost
+      become: false
+      run_once: true
+
+    - name: Save system identification JSON report
+      ansible.builtin.copy:
+        content: "{{ system_check | to_nice_json }}"
+        dest: >-
+          {{ report_path }}/{{ check_phase }}check/{{ inventory_hostname }}.json
+        mode: "0600"
+      delegate_to: localhost
+      become: false
+
+    - name: Display system identification results
+      ansible.builtin.debug:
+        var: system_check
+
+    - name: Validate supported operating system
+      ansible.builtin.assert:
+        that:
+          - system_check.system_identification.supported_os | bool
+        success_msg: >-
+          {{ inventory_hostname }} - Supported OS:
+          {{ ansible_facts.distribution }}
+          {{ ansible_facts.distribution_version }}
+        fail_msg: >-
+          {{ inventory_hostname }} - Unsupported OS:
+          {{ ansible_facts.distribution }}
+          {{ ansible_facts.distribution_version }}

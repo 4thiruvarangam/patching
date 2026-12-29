@@ -1,0 +1,241 @@
+---
+# =====================================================
+# Prepare Dynamic Inventory
+# =====================================================
+
+- name: Prepare dynamic inventory for patching
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  become: false
+
+  vars_files:
+    - vars/app_details.yml
+    - vars/database_details.yml
+
+  tasks:
+
+    - name: Validate required input parameters
+      ansible.builtin.assert:
+        that:
+          - application_name is defined
+          - application_env is defined
+          - change_request_id is defined
+        fail_msg: >-
+          ERROR - Mandatory input parameters are missing.
+          Provide application_name, application_env
+          and change_request_id.
+        success_msg: "All required input parameters are provided."
+      tags: always
+
+
+    - name: Validate application name
+      ansible.builtin.assert:
+        that:
+          - application_name in applications
+        fail_msg: "Invalid application name - {{ application_name }}"
+      tags: always
+
+
+    - name: Validate application environment
+      ansible.builtin.assert:
+        that:
+          - application_env in applications[application_name].environments
+        fail_msg: "Invalid application environment - {{ application_env }}"
+      tags: always
+
+
+    - name: Retrieve application servers
+      ansible.builtin.set_fact:
+        selected_servers: >-
+          {{
+            applications[application_name]
+            .environments[application_env]
+            .servers | unique | list
+          }}
+      tags: always
+
+
+    - name: Display selected application details
+      ansible.builtin.debug:
+        msg:
+          - "Application: {{ application_name }}"
+          - "Environment: {{ application_env }}"
+          - "Servers: {{ selected_servers }}"
+          - "Total Servers: {{ selected_servers | length }}"
+          - "Change Request: {{ change_request_id }}"
+      tags: always
+
+
+    - name: Add selected servers to dynamic inventory
+      ansible.builtin.add_host:
+        name: "{{ item }}"
+        groups: patching_targets
+      loop: "{{ selected_servers }}"
+      tags: always
+
+
+# =====================================================
+# DMZ Server Patching Automation
+# =====================================================
+
+- name: DMZ Server Patching Automation
+  hosts: patching_targets
+  gather_facts: false
+  become: true
+  become_method: sudo
+  become_user: root
+
+  vars_files:
+    - vars/app_details.yml
+    - vars/database_details.yml
+
+  tasks:
+
+    # =================================================
+    # Step 1 - Connection Validation
+    # =================================================
+
+    - name: Execute connection validation
+      ansible.builtin.include_tasks:
+        file: "{{ playbook_dir }}/tasks/connection_validation.yml"
+        apply:
+          tags:
+            - patching_precheck
+      tags:
+        - never
+        - patching_precheck
+
+
+    # =================================================
+    # Step 2 - Operating System Detection
+    # =================================================
+
+    - name: Execute operating system detection
+      ansible.builtin.include_tasks:
+        file: "{{ playbook_dir }}/tasks/os_detection.yml"
+        apply:
+          become: false
+          tags:
+            - patching_precheck
+      when:
+        - dns_validation_status | default(false) | bool
+        - ssh_validation_status | default(false) | bool
+        - sudo_validation_status | default(false) | bool
+      tags:
+        - never
+        - patching_precheck
+
+    - name: Execute Unix filesystem validation
+      ansible.builtin.include_tasks:
+        file: "{{ playbook_dir }}/tasks/ux_patching/file_system.yml"
+        apply:
+          tags:
+            - patching_precheck
+      when:
+        - detected_os_type | default('Unknown') == 'Unix'
+        - detected_os_family | default('Unknown') in ['RedHat', 'Suse']
+      tags:
+        - never
+        - patching_precheck        
+# =====================================================
+# Unix Network Validation
+# =====================================================
+
+    - name: Perform Unix network validation
+      ansible.builtin.include_tasks:
+        file: "{{ playbook_dir }}/tasks/ux_patching/network_checks.yml"
+
+        apply:
+          tags:
+            - patching_precheck
+
+      when:
+        - detected_os_type | default('Unknown') == 'Unix'
+        - detected_os_family | default('Unknown') in ['RedHat', 'Suse']
+        - filesystem_validation_status | default('Unhealthy') == 'Healthy'
+
+      tags:
+        - never
+        - patching_precheck        
+
+    - name: Perform Unix system validation
+      ansible.builtin.include_tasks:
+        file: "{{ playbook_dir }}/tasks/ux_patching/system_checks.yml"
+
+        apply:
+          tags:
+            - patching_precheck
+
+      when:
+        - detected_os_type | default('Unknown') == 'Unix'
+        - detected_os_family | default('Unknown') in ['RedHat', 'Suse']
+
+      tags:
+        - never
+        - patching_precheck  
+
+
+    - name: Perform Unix package manager validation
+      ansible.builtin.include_tasks:
+        file: "{{ playbook_dir }}/tasks/ux_patching/package_manager_checks.yml"
+
+        apply:
+          tags:
+            - patching_precheck
+
+      when:
+        - detected_os_type | default('Unknown') == 'Unix'
+        - detected_os_family | default('Unknown') in ['RedHat', 'Suse']
+
+      tags:
+        - never
+        - patching_precheck          
+
+    - name: Perform Unix time synchronization validation
+      ansible.builtin.include_tasks:
+        file: "{{ playbook_dir }}/tasks/ux_patching/timesync_checks.yml"
+
+        apply:
+          tags:
+            - patching_precheck
+
+      when:
+        - detected_os_type | default('Unknown') == 'Unix'
+        - detected_os_family | default('Unknown') in ['RedHat', 'Suse']
+
+      tags:
+        - never
+        - patching_precheck        
+
+    - name: Perform Unix process validation
+      ansible.builtin.include_tasks:
+        file: "{{ playbook_dir }}/tasks/ux_patching/application_process_checks.yml"
+
+        apply:
+          tags:
+            - patching_precheck
+
+      when:
+        - detected_os_type | default('Unknown') == 'Unix'
+        - detected_os_family | default('Unknown') in ['RedHat', 'Suse']
+
+      tags:
+        - never
+        - patching_precheck    
+
+    - name: Perform Registration server check
+      ansible.builtin.include_tasks:
+        file: "{{ playbook_dir }}/tasks/ux_patching/registration_checks.yml"
+
+        apply:
+          tags:
+            - patching_precheck
+
+      when:
+        - detected_os_type | default('Unknown') == 'Unix'
+        - detected_os_family | default('Unknown') in ['RedHat', 'Suse']
+
+      tags:
+        - never
+        - patching_precheck            

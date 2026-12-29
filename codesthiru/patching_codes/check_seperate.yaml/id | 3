@@ -1,0 +1,46 @@
+    id                  | 3
+    last_checked_time   | 2026-12-17 20:00:31.070751+00
+    application_name    | APP1
+    server_name         | linuxserver01
+    environment         | {}
+    os_family           | Linux
+    os_name             | Red Hat Enterprise Linux
+    os_version          | 9.6
+    f5_device_name      | name of f5url 
+    f5_pool_status      | enabled| disabled 
+    current_stage       | Precheck| postcheck 
+    patching_status     | Patching sucess or Patching failed 
+    remarks             | Patching failed reason 
+    precheck_status     | Sucess | Failed 
+    postcheck_status    | Sucess | Failed 
+    reboot_time_precheck| Uptime Details ( Reboot date and time )
+    reboot_time_postcheck| Uptime Details ( Reboot date and time )
+    patching_start_time | Time 
+    patching_end_time   | Time 
+    change_request_id   | CHG000001
+
+    Primary key - > servername + change request 
+
+
+
+
+    id                    | 1
+last_checked_time     | 2026-12-18 17:51:44.205001+00
+application_name      | APP1
+server_name           | linuxserver01
+environment           | Dev
+os_family             | Linux
+os_name               | Red Hat Enterprise Linux
+os_version            | 9.6
+f5_device_name        | f5.example.com
+f5_pool_status        | Disabled
+current_stage         | Precheck
+patching_status       | Patching Failed
+remarks               | /var filesystem utilization is 95%
+precheck_status       | Success
+postcheck_status      | Pending
+reboot_time_precheck  | 2026-12-10 14:30:00+00
+reboot_time_postcheck |
+precheck_time         | 2026-12-17 22:30:00+00
+postcheck_time        |
+change_request_id     | CHG000001

@@ -1,0 +1,19 @@
+---
+- name: this is loop practice
+  hosts: localhost
+
+  tasks:
+    - name: load the file
+      slurp:
+        src: users.json
+      register: source
+    
+   
+    - name: setfact the datafile
+      ansible.builtin.set_fact:
+        datafile: "{{ source.content | b64decode| from_json  }}"
+
+    - name: debug print
+      debug:
+        msg: "{{ item.1 }}"
+      loop: "{{ datafile | dict2items | subelements('value') }}"

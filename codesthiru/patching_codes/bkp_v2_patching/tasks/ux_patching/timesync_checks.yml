@@ -1,0 +1,456 @@
+---
+# =====================================================
+# Initialize Time Synchronization Validation Parameters
+# =====================================================
+
+- name: Initialize time synchronization validation status
+  ansible.builtin.set_fact:
+    system_time_validation_status: false
+    time_sync_validation_status: false
+    chrony_validation_status: false
+    timesync_overall_status: "Pending"
+
+    expected_timezone: "America/Los_Angeles"
+    detected_timezone: "Unknown"
+
+    ntp_enabled: "Unknown"
+    ntp_synchronized: "Unknown"
+    chrony_selected_sources: []
+
+
+# =====================================================
+# Checkpoint 1 - System Time Check
+# =====================================================
+
+- name: Collect current system time in Pacific Time
+  ansible.builtin.command:
+    argv:
+      - date
+      - "+%Y-%m-%d %H:%M:%S %Z"
+
+  environment:
+    LC_ALL: C
+    TZ: "{{ expected_timezone }}"
+
+  register: system_time_check
+  changed_when: false
+  failed_when: false
+  ignore_unreachable: true
+
+
+# =====================================================
+# Validate System Time
+# =====================================================
+
+- name: Set system time validation status
+  ansible.builtin.set_fact:
+    system_time_validation_status: >-
+      {{
+        not (system_time_check is unreachable)
+        and not (system_time_check is failed)
+        and (system_time_check.rc | default(1) | int == 0)
+        and
+        (
+          system_time_check.stdout
+          | default('')
+          | trim
+          is match(
+            '^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2} (PST|PDT)$'
+          )
+        )
+      }}
+
+
+# =====================================================
+# Display System Time
+# =====================================================
+
+- name: Display system time validation results
+  ansible.builtin.debug:
+    msg:
+      - "Server: {{ inventory_hostname }}"
+      - "Expected Timezone: {{ expected_timezone }}"
+      - "System Time Pacific: {{ system_time_check.stdout | default('Unavailable') }}"
+      - >-
+        Status: {{
+          'Success'
+          if system_time_validation_status | bool
+          else 'Failed'
+        }}
+
+
+# =====================================================
+# Update Database - System Time Check
+# =====================================================
+
+- name: Update system time status in database
+  ansible.builtin.include_tasks:
+    file: "{{ playbook_dir }}/tasks/handle_precheck_failure.yml"
+
+  vars:
+    validation_checkpoint: "System Time Check"
+    validation_checkpoint_detail: ""
+
+    validation_status: >-
+      {{
+        'Success'
+        if system_time_validation_status | bool
+        else 'Failed'
+      }}
+
+    validation_message: >-
+      {{
+        'System Time Pacific: '
+        ~ (system_time_check.stdout | trim)
+        if system_time_validation_status | bool
+        else
+        'ERROR - Unable to retrieve Pacific system time | '
+        ~ (
+          system_time_check.stderr
+          | default(
+              system_time_check.msg
+              | default('Invalid or unavailable system time'),
+              true
+            )
+        )
+      }}
+
+    validation_stop_on_failure: false
+
+
+# =====================================================
+# Checkpoint 2 - Time Synchronization Check
+# =====================================================
+
+- name: Collect time synchronization configuration
+  ansible.builtin.command:
+    argv:
+      - timeout
+      - --kill-after=5s
+      - 30s
+      - timedatectl
+      - show
+      - -p
+      - Timezone
+      - -p
+      - NTPSynchronized
+      - -p
+      - NTP
+
+  environment:
+    LC_ALL: C
+
+  register: time_sync_check
+  changed_when: false
+  failed_when: false
+  ignore_errors: true
+  ignore_unreachable: true
+
+  async: 45
+  poll: 5
+
+
+# =====================================================
+# Extract Time Synchronization Information
+# =====================================================
+
+- name: Extract timezone and NTP configuration
+  ansible.builtin.set_fact:
+    detected_timezone: >-
+      {{
+        time_sync_check.stdout_lines
+        | default([])
+        | select('match', '^Timezone=')
+        | map('regex_replace', '^Timezone=', '')
+        | first
+        | default('Unknown', true)
+      }}
+
+    ntp_enabled: >-
+      {{
+        time_sync_check.stdout_lines
+        | default([])
+        | select('match', '^NTP=')
+        | map('regex_replace', '^NTP=', '')
+        | first
+        | default('Unknown', true)
+      }}
+
+    ntp_synchronized: >-
+      {{
+        time_sync_check.stdout_lines
+        | default([])
+        | select('match', '^NTPSynchronized=')
+        | map('regex_replace', '^NTPSynchronized=', '')
+        | first
+        | default('Unknown', true)
+      }}
+
+
+# =====================================================
+# Validate Time Synchronization
+# =====================================================
+
+- name: Set time synchronization validation status
+  ansible.builtin.set_fact:
+    time_sync_validation_status: >-
+      {{
+        not (time_sync_check is unreachable)
+        and not (time_sync_check is failed)
+        and (time_sync_check.rc | default(1) | int == 0)
+        and (detected_timezone == expected_timezone)
+        and (ntp_enabled | string | lower == 'yes')
+        and (ntp_synchronized | string | lower == 'yes')
+      }}
+
+
+# =====================================================
+# Display Time Synchronization Results
+# =====================================================
+
+- name: Display time synchronization validation results
+  ansible.builtin.debug:
+    msg:
+      - "Server: {{ inventory_hostname }}"
+      - "Expected Timezone: {{ expected_timezone }}"
+      - "Detected Timezone: {{ detected_timezone }}"
+      - >-
+        Timezone Validation: {{
+          'Success'
+          if detected_timezone == expected_timezone
+          else 'Failed'
+        }}
+      - "NTP Enabled: {{ ntp_enabled }}"
+      - "NTP Synchronized: {{ ntp_synchronized }}"
+      - >-
+        Status: {{
+          'Success'
+          if time_sync_validation_status | bool
+          else 'Failed'
+        }}
+
+
+# =====================================================
+# Update Database - Time Synchronization Check
+# =====================================================
+
+- name: Update time synchronization status in database
+  ansible.builtin.include_tasks:
+    file: "{{ playbook_dir }}/tasks/handle_precheck_failure.yml"
+
+  vars:
+    validation_checkpoint: "Time Synchronization Check"
+    validation_checkpoint_detail: ""
+
+    validation_status: >-
+      {{
+        'Success'
+        if time_sync_validation_status | bool
+        else 'Failed'
+      }}
+
+    validation_message: >-
+      {{
+        'Timezone: ' ~ detected_timezone
+        ~ ' | NTP: ' ~ (ntp_enabled | string)
+        ~ ' | Synchronized: ' ~ (ntp_synchronized | string)
+        if time_sync_validation_status | bool
+        else
+        'ERROR - Time synchronization validation failed'
+        ~ ' | Expected Timezone: ' ~ expected_timezone
+        ~ ' | Detected Timezone: ' ~ detected_timezone
+        ~ ' | NTP: ' ~ (ntp_enabled | string)
+        ~ ' | Synchronized: ' ~ (ntp_synchronized | string)
+        ~ ' | Details: '
+        ~ (
+          time_sync_check.stderr
+          | default(time_sync_check.msg | default(''), true)
+        )
+      }}
+
+    validation_stop_on_failure: false
+
+
+# =====================================================
+# Checkpoint 3 - Chrony Sources Check
+# =====================================================
+
+- name: Collect Chrony time synchronization sources
+  ansible.builtin.command:
+    argv:
+      - timeout
+      - --kill-after=5s
+      - 30s
+      - chronyc
+      - sources
+      - -n
+
+  environment:
+    LC_ALL: C
+
+  register: chrony_sources_check
+  changed_when: false
+  failed_when: false
+  ignore_errors: true
+  ignore_unreachable: true
+
+  async: 45
+  poll: 5
+
+
+# =====================================================
+# Identify Selected Chrony Time Sources
+# =====================================================
+# ^* = Selected NTP server
+# =* = Selected NTP peer
+# #* = Selected reference clock
+# =====================================================
+
+- name: Identify selected Chrony synchronization sources
+  ansible.builtin.set_fact:
+    chrony_selected_sources: >-
+      {{
+        chrony_sources_check.stdout_lines
+        | default([])
+        | select('match', '^\s*[\^=#]\*\s+')
+        | map(
+            'regex_replace',
+            '^\s*[\^=#]\*\s+(\S+).*$',
+            '\1'
+          )
+        | list
+      }}
+
+
+# =====================================================
+# Validate Chrony Sources
+# =====================================================
+
+- name: Set Chrony validation status
+  ansible.builtin.set_fact:
+    chrony_validation_status: >-
+      {{
+        not (chrony_sources_check is unreachable)
+        and not (chrony_sources_check is failed)
+        and (chrony_sources_check.rc | default(1) | int == 0)
+        and (chrony_selected_sources | length > 0)
+      }}
+
+
+# =====================================================
+# Display Chrony Sources
+# =====================================================
+
+- name: Display Chrony sources validation results
+  ansible.builtin.debug:
+    msg:
+      - "Server: {{ inventory_hostname }}"
+      - "Chrony Sources: {{ chrony_sources_check.stdout_lines | default([]) }}"
+      - "Selected Sources: {{ chrony_selected_sources }}"
+      - >-
+        Status: {{
+          'Success'
+          if chrony_validation_status | bool
+          else 'Failed'
+        }}
+
+
+# =====================================================
+# Update Database - Chrony Sources Check
+# =====================================================
+
+- name: Update Chrony sources status in database
+  ansible.builtin.include_tasks:
+    file: "{{ playbook_dir }}/tasks/handle_precheck_failure.yml"
+
+  vars:
+    validation_checkpoint: "Chrony Sources Check"
+    validation_checkpoint_detail: ""
+
+    validation_status: >-
+      {{
+        'Success'
+        if chrony_validation_status | bool
+        else 'Failed'
+      }}
+
+    validation_message: >-
+      {{
+        'Selected NTP Source: '
+        ~ (chrony_selected_sources | join(', '))
+        if chrony_validation_status | bool
+        else
+        'ERROR - No active Chrony synchronization source found'
+        if (chrony_sources_check.rc | default(1) | int == 0)
+        else
+        'ERROR - Unable to retrieve Chrony sources | '
+        ~ (
+          chrony_sources_check.stderr
+          | default(
+              chrony_sources_check.msg | default('Unknown error'),
+              true
+            )
+        )
+      }}
+
+    validation_stop_on_failure: false
+
+
+# =====================================================
+# Set Overall Time Synchronization Validation Status
+# =====================================================
+
+- name: Set overall time synchronization validation status
+  ansible.builtin.set_fact:
+    timesync_overall_status: >-
+      {{
+        'Healthy'
+        if (
+          (system_time_validation_status | bool)
+          and
+          (time_sync_validation_status | bool)
+          and
+          (chrony_validation_status | bool)
+        )
+        else 'Warning'
+      }}
+
+
+# =====================================================
+# Display Overall Time Synchronization Summary
+# =====================================================
+
+- name: Display overall time synchronization validation summary
+  ansible.builtin.debug:
+    msg:
+      - "Server: {{ inventory_hostname }}"
+      - "System Time Pacific: {{ system_time_check.stdout | default('Unavailable') }}"
+      - "Expected Timezone: {{ expected_timezone }}"
+      - "Detected Timezone: {{ detected_timezone }}"
+      - "NTP Enabled: {{ ntp_enabled }}"
+      - "NTP Synchronized: {{ ntp_synchronized }}"
+      - "Selected Chrony Sources: {{ chrony_selected_sources }}"
+
+      - >-
+        System Time Check: {{
+          'Success'
+          if system_time_validation_status | bool
+          else 'Failed'
+        }}
+
+      - >-
+        Time Synchronization Check: {{
+          'Success'
+          if time_sync_validation_status | bool
+          else 'Failed'
+        }}
+
+      - >-
+        Chrony Sources Check: {{
+          'Success'
+          if chrony_validation_status | bool
+          else 'Failed'
+        }}
+
+      - "Overall Status: {{ timesync_overall_status }}"
+      - "Proceeding to next precheck validation"

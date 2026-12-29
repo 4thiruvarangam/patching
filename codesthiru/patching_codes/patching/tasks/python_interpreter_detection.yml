@@ -1,0 +1,71 @@
+---
+# =====================================================
+# Identify Compatible Python Interpreter
+# =====================================================
+
+- name: Discover available Python interpreters
+  ansible.builtin.raw: |
+    for python in \
+      /usr/bin/python3.13 \
+      /usr/bin/python3.12 \
+      /usr/bin/python3.11 \
+      /usr/bin/python3.10 \
+      /usr/bin/python3.9 \
+      /usr/local/bin/python3.13 \
+      /usr/local/bin/python3.12 \
+      /usr/local/bin/python3.11 \
+      /usr/bin/python3 \
+      /usr/libexec/platform-python
+    do
+      if [ -x "$python" ]; then
+        if "$python" -c 'import sys; sys.exit(0 if (3,9) <= sys.version_info[:2] <= (3,13) else 1)' 2>/dev/null; then
+          echo "$python"
+          exit 0
+        fi
+      fi
+    done
+
+    exit 1
+
+  register: python_detection
+  become: false
+  changed_when: false
+  failed_when: false
+  ignore_unreachable: true
+
+
+# =====================================================
+# Set Python Interpreter Dynamically
+# =====================================================
+
+- name: Set compatible Python interpreter
+  ansible.builtin.set_fact:
+    ansible_python_interpreter: "{{ python_detection.stdout | trim }}"
+
+  when:
+    - python_detection.rc | default(1) | int == 0
+    - python_detection.stdout | default('') | trim | length > 0
+
+
+# =====================================================
+# Display Selected Python Interpreter
+# =====================================================
+
+- name: Display selected Python interpreter
+  ansible.builtin.debug:
+    msg:
+      - "Server: {{ inventory_hostname }}"
+      - "Python Interpreter: {{ ansible_python_interpreter | default('Not Found') }}"
+
+
+# =====================================================
+# Validate Python Availability
+# =====================================================
+
+- name: Validate compatible Python interpreter
+  ansible.builtin.assert:
+    that:
+      - python_detection.rc | default(1) | int == 0
+      - ansible_python_interpreter is defined
+    success_msg: "Compatible Python interpreter identified"
+    fail_msg: "No compatible Python interpreter found"

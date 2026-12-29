@@ -1,0 +1,563 @@
+---
+# =====================================================
+# Initialize Network Validation Parameters
+# =====================================================
+
+- name: Initialize network validation parameters
+  ansible.builtin.set_fact:
+    network_validation_status: "Pending"
+    network_check_timeout: 30
+    minimum_dns_servers: 1
+
+
+# =====================================================
+# Checkpoint 1 - Network Interfaces
+# =====================================================
+
+- name: Collect active network interfaces
+  ansible.builtin.command:
+    argv:
+      - timeout
+      - "{{ network_check_timeout | string }}s"
+      - ip
+      - -o
+      - addr
+      - show
+      - up
+      - scope
+      - global
+
+  environment:
+    LC_ALL: C
+
+  register: network_interfaces
+  changed_when: false
+  failed_when: false
+  ignore_unreachable: true
+
+
+- name: Set network interface validation status
+  ansible.builtin.set_fact:
+    network_interfaces_status: >-
+      {{
+        not (network_interfaces is unreachable)
+        and (network_interfaces.rc | default(1) | int == 0)
+        and (network_interfaces.stdout | default('') | trim | length > 0)
+      }}
+
+
+- name: Display network interface information
+  ansible.builtin.debug:
+    var: network_interfaces.stdout_lines
+
+
+- name: Update network interface status in database
+  ansible.builtin.include_tasks:
+    file: "{{ playbook_dir }}/tasks/handle_precheck_failure.yml"
+
+  vars:
+    validation_checkpoint: "Network Check"
+    validation_checkpoint_detail: "Network Interfaces"
+
+    validation_status: >-
+      {{
+        'Success'
+        if network_interfaces_status | bool
+        else 'Failed'
+      }}
+
+    validation_message: >-
+      {{
+        'SUCCESS - Active network interfaces available'
+        if network_interfaces_status | bool
+        else
+        'ERROR - No active network interface with a global-scope IP address'
+        ~ ' | Details: '
+        ~ (network_interfaces.stderr | default(network_interfaces.msg | default('')))
+      }}
+
+    validation_stop_on_failure: true
+
+
+# =====================================================
+# Checkpoint 2 - Routing Table
+# =====================================================
+
+- name: Collect routing table information
+  ansible.builtin.command:
+    argv:
+      - timeout
+      - "{{ network_check_timeout | string }}s"
+      - ip
+      - route
+      - show
+      - table
+      - all
+
+  environment:
+    LC_ALL: C
+
+  register: network_routes
+  changed_when: false
+  failed_when: false
+  ignore_unreachable: true
+
+
+- name: Set routing table validation status
+  ansible.builtin.set_fact:
+    network_routes_status: >-
+      {{
+        not (network_routes is unreachable)
+        and (network_routes.rc | default(1) | int == 0)
+        and (network_routes.stdout | default('') | trim | length > 0)
+      }}
+
+
+- name: Display routing table information
+  ansible.builtin.debug:
+    var: network_routes.stdout_lines
+
+
+- name: Update routing table status in database
+  ansible.builtin.include_tasks:
+    file: "{{ playbook_dir }}/tasks/handle_precheck_failure.yml"
+
+  vars:
+    validation_checkpoint: "Network Check"
+    validation_checkpoint_detail: "Routing Table"
+
+    validation_status: >-
+      {{
+        'Success'
+        if network_routes_status | bool
+        else 'Failed'
+      }}
+
+    validation_message: >-
+      {{
+        'SUCCESS - Routing table available'
+        if network_routes_status | bool
+        else
+        'ERROR - Routing table unavailable'
+        ~ ' | Details: '
+        ~ (network_routes.stderr | default(network_routes.msg | default('')))
+      }}
+
+    validation_stop_on_failure: true
+
+
+# =====================================================
+# Checkpoint 3 - Default Gateway
+# =====================================================
+# Reuse routing table output.
+# No additional command is required.
+# =====================================================
+
+- name: Identify default gateway routes
+  ansible.builtin.set_fact:
+    default_gateway_routes: >-
+      {{
+        network_routes.stdout_lines
+        | default([])
+        | select('match', '^default(\s|$)')
+        | list
+      }}
+
+
+- name: Set default gateway validation status
+  ansible.builtin.set_fact:
+    default_gateway_status: >-
+      {{
+        default_gateway_routes | length > 0
+      }}
+
+
+- name: Display default gateway information
+  ansible.builtin.debug:
+    var: default_gateway_routes
+
+
+- name: Update default gateway status in database
+  ansible.builtin.include_tasks:
+    file: "{{ playbook_dir }}/tasks/handle_precheck_failure.yml"
+
+  vars:
+    validation_checkpoint: "Network Check"
+    validation_checkpoint_detail: "Default Gateway"
+
+    validation_status: >-
+      {{
+        'Success'
+        if default_gateway_status | bool
+        else 'Failed'
+      }}
+
+    validation_message: >-
+      {{
+        'SUCCESS - ' ~ (default_gateway_routes | join('; '))
+        if default_gateway_status | bool
+        else 'ERROR - Default route not configured'
+      }}
+
+    validation_stop_on_failure: false
+
+
+# =====================================================
+# Checkpoint 4 - Hosts File
+# =====================================================
+
+- name: Read hosts file
+  ansible.builtin.slurp:
+    src: /etc/hosts
+
+  register: hosts_file
+  changed_when: false
+  failed_when: false
+  ignore_unreachable: true
+
+
+- name: Decode hosts file content
+  ansible.builtin.set_fact:
+    hosts_file_content: >-
+      {{
+        hosts_file.content
+        | default('')
+        | b64decode
+      }}
+
+
+- name: Set hosts file validation status
+  ansible.builtin.set_fact:
+    hosts_file_status: >-
+      {{
+        not (hosts_file is unreachable)
+        and hosts_file.content is defined
+        and (hosts_file_content | trim | length > 0)
+      }}
+
+
+- name: Display hosts file content
+  ansible.builtin.debug:
+    msg: "{{ hosts_file_content.splitlines() }}"
+
+
+- name: Update hosts file status in database
+  ansible.builtin.include_tasks:
+    file: "{{ playbook_dir }}/tasks/handle_precheck_failure.yml"
+
+  vars:
+    validation_checkpoint: "Network Check"
+    validation_checkpoint_detail: "Hosts File"
+
+    validation_status: >-
+      {{
+        'Success'
+        if hosts_file_status | bool
+        else 'Failed'
+      }}
+
+    validation_message: >-
+      {{
+        'SUCCESS - /etc/hosts is readable and non-empty'
+        if hosts_file_status | bool
+        else 'ERROR - /etc/hosts is missing, empty or unreadable'
+      }}
+
+    validation_stop_on_failure: true
+
+
+# =====================================================
+# Checkpoint 5 - DNS Resolver Configuration
+# =====================================================
+
+- name: Read DNS resolver configuration
+  ansible.builtin.slurp:
+    src: /etc/resolv.conf
+
+  register: resolver_file
+  changed_when: false
+  failed_when: false
+  ignore_unreachable: true
+
+
+- name: Decode DNS resolver configuration
+  ansible.builtin.set_fact:
+    resolver_file_content: >-
+      {{
+        resolver_file.content
+        | default('')
+        | b64decode
+      }}
+
+
+- name: Set DNS resolver validation status
+  ansible.builtin.set_fact:
+    resolver_file_status: >-
+      {{
+        not (resolver_file is unreachable)
+        and resolver_file.content is defined
+      }}
+
+
+- name: Display DNS resolver configuration
+  ansible.builtin.debug:
+    msg: "{{ resolver_file_content.splitlines() }}"
+
+
+- name: Update DNS resolver status in database
+  ansible.builtin.include_tasks:
+    file: "{{ playbook_dir }}/tasks/handle_precheck_failure.yml"
+
+  vars:
+    validation_checkpoint: "Network Check"
+    validation_checkpoint_detail: "DNS Resolver"
+
+    validation_status: >-
+      {{
+        'Success'
+        if resolver_file_status | bool
+        else 'Failed'
+      }}
+
+    validation_message: >-
+      {{
+        'SUCCESS - /etc/resolv.conf is readable'
+        if resolver_file_status | bool
+        else 'ERROR - /etc/resolv.conf is missing or unreadable'
+      }}
+
+    validation_stop_on_failure: true
+
+
+# =====================================================
+# Checkpoint 6 - DNS Policy Validation
+# =====================================================
+# Reuse /etc/resolv.conf content.
+# =====================================================
+
+- name: Identify configured DNS nameservers
+  ansible.builtin.set_fact:
+    configured_dns_servers: >-
+      {{
+        resolver_file_content
+        | regex_findall(
+            '(?m)^[ \t]*nameserver[ \t]+([^ \t\r\n#;]+)'
+          )
+        | unique
+        | list
+      }}
+
+
+- name: Set DNS policy validation status
+  ansible.builtin.set_fact:
+    dns_policy_status: >-
+      {{
+        configured_dns_servers | length
+        >= minimum_dns_servers | int
+      }}
+
+
+- name: Display DNS policy validation details
+  ansible.builtin.debug:
+    msg:
+      - "Server: {{ inventory_hostname }}"
+      - "Configured DNS Servers: {{ configured_dns_servers }}"
+      - "DNS Server Count: {{ configured_dns_servers | length }}"
+      - "Minimum Required: {{ minimum_dns_servers }}"
+      - >-
+        Status: {{
+          'Success'
+          if dns_policy_status | bool
+          else 'Failed'
+        }}
+
+
+- name: Update DNS policy status in database
+  ansible.builtin.include_tasks:
+    file: "{{ playbook_dir }}/tasks/handle_precheck_failure.yml"
+
+  vars:
+    validation_checkpoint: "Network Check"
+    validation_checkpoint_detail: "DNS Policy"
+
+    validation_status: >-
+      {{
+        'Success'
+        if dns_policy_status | bool
+        else 'Failed'
+      }}
+
+    validation_message: >-
+      {{
+        'SUCCESS - DNS Servers: '
+        ~ (configured_dns_servers | join(', '))
+        if dns_policy_status | bool
+        else
+        'ERROR - Insufficient DNS servers'
+        ~ ' | Required: '
+        ~ (minimum_dns_servers | string)
+        ~ ' | Configured: '
+        ~ (configured_dns_servers | length | string)
+      }}
+
+    validation_stop_on_failure: true
+
+
+# =====================================================
+# Checkpoint 7 - Proxy Configuration
+# =====================================================
+# Collect only proxy variable names.
+# Do not expose proxy passwords or credentials.
+# =====================================================
+
+- name: Identify configured proxy environment variables
+  ansible.builtin.shell: |
+    for variable in \
+      http_proxy https_proxy no_proxy all_proxy \
+      HTTP_PROXY HTTPS_PROXY NO_PROXY ALL_PROXY
+    do
+      if [ -n "$(printenv "$variable" 2>/dev/null)" ]; then
+        printf '%s\n' "$variable"
+      fi
+    done
+    exit 0
+
+  register: proxy_configuration
+  changed_when: false
+  failed_when: false
+  ignore_unreachable: true
+
+
+- name: Set proxy validation status
+  ansible.builtin.set_fact:
+    proxy_configuration_status: >-
+      {{
+        not (proxy_configuration is unreachable)
+        and (proxy_configuration.rc | default(1) | int == 0)
+      }}
+
+
+- name: Display proxy configuration status
+  ansible.builtin.debug:
+    msg:
+      - "Server: {{ inventory_hostname }}"
+      - >-
+        Configured Proxy Variables: {{
+          proxy_configuration.stdout_lines | default([])
+        }}
+      - >-
+        Proxy Configured: {{
+          'Yes'
+          if proxy_configuration.stdout | default('') | trim | length > 0
+          else 'No'
+        }}
+
+
+- name: Update proxy configuration status in database
+  ansible.builtin.include_tasks:
+    file: "{{ playbook_dir }}/tasks/handle_precheck_failure.yml"
+
+  vars:
+    validation_checkpoint: "Network Check"
+    validation_checkpoint_detail: "Proxy Configuration"
+
+    validation_status: >-
+      {{
+        'Success'
+        if proxy_configuration_status | bool
+        else 'Failed'
+      }}
+
+    validation_message: >-
+      {{
+        (
+          'SUCCESS - Proxy variables configured: '
+          ~ (proxy_configuration.stdout_lines | default([]) | join(', '))
+          if proxy_configuration.stdout | default('') | trim | length > 0
+          else 'SUCCESS - No proxy configured'
+        )
+        if proxy_configuration_status | bool
+        else 'ERROR - Unable to collect proxy configuration'
+      }}
+
+    validation_stop_on_failure: false
+
+
+# =====================================================
+# Overall Network Validation Status
+# =====================================================
+
+- name: Set overall network validation status
+  ansible.builtin.set_fact:
+    network_validation_status: >-
+      {{
+        'Failed'
+        if not (
+          (network_interfaces_status | bool)
+          and (network_routes_status | bool)
+          and (hosts_file_status | bool)
+          and (resolver_file_status | bool)
+          and (dns_policy_status | bool)
+        )
+        else
+        'Warning'
+        if not (
+          (default_gateway_status | bool)
+          and (proxy_configuration_status | bool)
+        )
+        else 'Success'
+      }}
+
+
+# =====================================================
+# Display Overall Network Validation Summary
+# =====================================================
+
+- name: Display overall network validation status
+  ansible.builtin.debug:
+    msg:
+      - "Server: {{ inventory_hostname }}"
+      - >-
+        Network Interfaces: {{
+          'Success' if network_interfaces_status | bool else 'Failed'
+        }}
+      - >-
+        Routing Table: {{
+          'Success' if network_routes_status | bool else 'Failed'
+        }}
+      - >-
+        Default Gateway: {{
+          'Success' if default_gateway_status | bool else 'Failed'
+        }}
+      - >-
+        Hosts File: {{
+          'Success' if hosts_file_status | bool else 'Failed'
+        }}
+      - >-
+        DNS Resolver: {{
+          'Success' if resolver_file_status | bool else 'Failed'
+        }}
+      - >-
+        DNS Policy: {{
+          'Success' if dns_policy_status | bool else 'Failed'
+        }}
+      - >-
+        Proxy Configuration: {{
+          'Success' if proxy_configuration_status | bool else 'Failed'
+        }}
+      - "Overall Network Validation: {{ network_validation_status }}"
+
+
+# =====================================================
+# Continue to Next Precheck
+# =====================================================
+
+- name: Display network validation completion
+  ansible.builtin.debug:
+    msg:
+      - "Server: {{ inventory_hostname }}"
+      - "Network Validation: {{ network_validation_status }}"
+      - "Proceeding to next precheck validation"
+
+  when:
+    - network_validation_status in ['Success', 'Warning']

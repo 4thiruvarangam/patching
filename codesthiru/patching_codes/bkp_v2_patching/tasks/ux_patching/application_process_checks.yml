@@ -1,0 +1,352 @@
+---
+# =====================================================
+# Initialize Process Validation Parameters
+# =====================================================
+
+- name: Initialize process validation parameters
+  ansible.builtin.set_fact:
+    wanted_processes:
+      - application_service.sh
+      - app_callback.sh   
+      
+
+    process_validation_results: []
+    process_validation_status: "Pending"
+
+
+# =====================================================
+# Remove Duplicate Process Names
+# =====================================================
+
+- name: Identify processes to validate
+  ansible.builtin.set_fact:
+    processes_to_check: >-
+      {{
+        wanted_processes
+        | unique
+        | list
+      }}
+
+
+# =====================================================
+# Display Process Validation Configuration
+# =====================================================
+
+- name: Display process validation configuration
+  ansible.builtin.debug:
+    msg:
+      - "Server: {{ inventory_hostname }}"
+      - "Wanted Processes: {{ wanted_processes }}"
+      - "Processes to Check: {{ processes_to_check }}"
+      - "Total Processes: {{ processes_to_check | length }}"
+
+
+# =====================================================
+# Validate Wanted Process Configuration
+# =====================================================
+
+- name: Handle empty wanted process configuration
+  ansible.builtin.include_tasks:
+    file: "{{ playbook_dir }}/tasks/handle_precheck_failure.yml"
+
+  vars:
+    validation_checkpoint: "Process Check"
+    validation_checkpoint_detail: ""
+    validation_status: "Failed"
+    validation_message: "ERROR - No wanted processes configured"
+    validation_stop_on_failure: true
+
+  when: processes_to_check | length == 0
+
+
+# =====================================================
+# Check Wanted Processes
+# =====================================================
+
+# =====================================================
+# Check Wanted Processes
+# =====================================================
+
+- name: Check whether wanted processes are running
+  ansible.builtin.command:
+    argv:
+      - pgrep
+      - "{{ '-f' if item.endswith('.sh') else '-x' }}"
+      - --
+      - >-
+        {{
+          '(^|[ /])' ~ (item | regex_escape) ~ '([[:space:]]|$)'
+          if item.endswith('.sh')
+          else (item | regex_escape)
+        }}
+
+  environment:
+    LC_ALL: C
+
+  loop: "{{ processes_to_check }}"
+
+  loop_control:
+    label: "{{ item }}"
+
+  register: process_health_check
+
+  changed_when: false
+  failed_when: false
+  ignore_errors: true
+  ignore_unreachable: true
+
+
+# =====================================================
+# Collect Individual Process Validation Results
+# =====================================================
+# pgrep return codes:
+# 0 = Process found
+# 1 = Process not found
+# 2 = Syntax error
+# 3 = Fatal error
+# =====================================================
+
+- name: Collect individual process validation results
+  ansible.builtin.set_fact:
+    process_validation_results: >-
+      {{
+        process_validation_results
+        +
+        [
+          {
+            'process': item.item,
+
+            'return_code': item.rc | default(99),
+
+            'process_ids': (
+              item.stdout_lines | default([])
+              if process_running | bool
+              else []
+            ),
+
+            'process_count': (
+              item.stdout_lines | default([]) | length
+              if process_running | bool
+              else 0
+            ),
+
+            'status': (
+              'Running'
+              if process_running | bool
+              else 'Not Running'
+              if (item.rc | default(99) | int == 1)
+              else 'Check Failed'
+            ),
+
+            'reason': (
+              'Process is running'
+              if process_running | bool
+              else 'Process is not running'
+              if (item.rc | default(99) | int == 1)
+              else
+              'Unable to validate process | '
+              ~ (
+                item.stderr
+                | default(
+                    item.msg | default('Unknown error'),
+                    true
+                  )
+              )
+            )
+          }
+        ]
+      }}
+
+  vars:
+    process_running: >-
+      {{
+        not (item is unreachable)
+        and not (item is failed)
+        and (item.rc | default(99) | int == 0)
+        and (item.stdout_lines | default([]) | length > 0)
+      }}
+
+  loop: "{{ process_health_check.results | default([]) }}"
+
+  loop_control:
+    label: "{{ item.item }}"
+
+
+# =====================================================
+# Display Individual Process Validation Results
+# =====================================================
+
+- name: Display individual process validation results
+  ansible.builtin.debug:
+    msg:
+      - "Server: {{ inventory_hostname }}"
+      - "Process: {{ item.process }}"
+      - "Process IDs: {{ item.process_ids }}"
+      - "Process Count: {{ item.process_count }}"
+      - "Return Code: {{ item.return_code }}"
+      - "Status: {{ item.status }}"
+      - "Reason: {{ item.reason }}"
+
+  loop: "{{ process_validation_results }}"
+
+  loop_control:
+    label: "{{ item.process }}"
+
+
+# =====================================================
+# Update Database - Individual Process Check
+# =====================================================
+
+- name: Update individual process status in database
+  ansible.builtin.include_tasks:
+    file: "{{ playbook_dir }}/tasks/handle_precheck_failure.yml"
+
+  vars:
+    validation_checkpoint: "Process Check"
+
+    validation_checkpoint_detail: >-
+      {{
+        process_result.process
+      }}
+
+    validation_status: >-
+      {{
+        'Success'
+        if process_result.status == 'Running'
+        else 'Failed'
+      }}
+
+    validation_message: >-
+      {{
+        process_result.process
+        ~ ' is running'
+        if process_result.status == 'Running'
+        else
+        process_result.process
+        ~ ' is not running'
+        if process_result.status == 'Not Running'
+        else
+        process_result.process
+        ~ ' | '
+        ~ process_result.reason
+      }}
+
+    validation_stop_on_failure: false
+
+  loop: "{{ process_validation_results }}"
+
+  loop_control:
+    loop_var: process_result
+    label: "{{ process_result.process }}"
+
+
+# =====================================================
+# Identify Running Processes
+# =====================================================
+
+- name: Identify running processes
+  ansible.builtin.set_fact:
+    running_processes: >-
+      {{
+        process_validation_results
+        | selectattr('status', 'equalto', 'Running')
+        | list
+      }}
+
+
+# =====================================================
+# Identify Missing or Failed Processes
+# =====================================================
+
+- name: Identify missing or failed processes
+  ansible.builtin.set_fact:
+    failed_processes: >-
+      {{
+        process_validation_results
+        | rejectattr('status', 'equalto', 'Running')
+        | list
+      }}
+
+
+# =====================================================
+# Set Overall Process Validation Status
+# =====================================================
+
+# - name: Set overall process validation status
+#   ansible.builtin.set_fact:
+#     process_validation_status: >-
+#       {{
+#         'Healthy'
+#         if (
+#           (processes_to_check | length > 0)
+#           and
+#           (
+#             process_validation_results | length
+#             == processes_to_check | length
+#           )
+#           and
+#           (failed_processes | length == 0)
+#         )
+#         else 'Unhealthy'
+#       }}
+
+
+# =====================================================
+# Display Overall Process Validation Summary
+# =====================================================
+
+- name: Display overall process validation summary
+  ansible.builtin.debug:
+    msg:
+      - "Server: {{ inventory_hostname }}"
+      - "Checkpoint: Process Check"
+      - "Total Wanted Processes: {{ wanted_processes | length }}"
+      - "Total Selected Processes: {{ processes_to_check | length }}"
+      - "Total Checked Processes: {{ process_validation_results | length }}"
+      - "Running Processes: {{ running_processes | length }}"
+      - "Failed Processes: {{ failed_processes | length }}"
+      - "Process Validation: {{ process_validation_status }}"
+
+
+# =====================================================
+# Display Failed Processes
+# =====================================================
+
+- name: Display failed processes
+  ansible.builtin.debug:
+    msg:
+      - "Server: {{ inventory_hostname }}"
+      - "Process: {{ item.process }}"
+      - "Status: {{ item.status }}"
+      - "Reason: {{ item.reason }}"
+
+  loop: "{{ failed_processes }}"
+
+  loop_control:
+    label: "{{ item.process }}"
+
+
+# =====================================================
+# Stop Host if Process Validation Failed
+# =====================================================
+
+# - name: Stop server execution on process validation failure
+#   ansible.builtin.meta: end_host
+
+#   when: process_validation_status == 'Unhealthy'
+
+
+# =====================================================
+# Process Validation Completed Successfully
+# =====================================================
+
+- name: Display successful process validation
+  ansible.builtin.debug:
+    msg:
+      - "Server: {{ inventory_hostname }}"
+      - "Process Check: SUCCESS"
+      - "Process Validation: SUCCESS"
+      - "All wanted processes are running"
+      - "Proceeding to next precheck validation"
+
+  when: process_validation_status == 'Healthy'

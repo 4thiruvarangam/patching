@@ -1,0 +1,442 @@
+---
+# =====================================================
+# Load Database Configuration
+# =====================================================
+
+- name: Load database configuration
+  ansible.builtin.include_vars:
+    file: "{{ playbook_dir }}/vars/database_details.yml"
+  no_log: true
+
+
+# =====================================================
+# Prepare Patching Status Information
+# =====================================================
+
+- name: Set patching status information
+  ansible.builtin.set_fact:
+    patching_data:
+      application_name: "{{ application_name }}"
+      server_name: "{{ inventory_hostname }}"
+      environment: "{{ application_env }}"
+      change_request_id: "{{ change_request_id }}"
+      current_stage: "{{ db_current_stage }}"
+      patching_status: "{{ db_patching_status }}"
+      checkpoint_detail: "{{ db_checkpoint_detail | default('N/A', true) }}"
+      remarks: "{{ db_remarks }}"
+      precheck_status: "{{ db_precheck_status }}"
+      postcheck_status: "Pending"
+
+
+# =====================================================
+# Prepare Oracle MERGE Query
+# =====================================================
+
+- name: Set insert or update patching query
+  ansible.builtin.set_fact:
+    insert_patching_query: |
+      MERGE INTO dmz_servers_patching existing
+
+      USING (
+
+          SELECT
+              :application_name AS application_name,
+              :server_name AS server_name,
+              :environment AS environment,
+              :change_request_id AS change_request_id,
+              :current_stage AS current_stage,
+              :patching_status AS patching_status,
+              :checkpoint_detail AS checkpoint_detail,
+              :remarks AS remarks,
+              :precheck_status AS precheck_status,
+              :postcheck_status AS postcheck_status
+
+          FROM dual
+
+      ) incoming
+
+      ON (
+
+          existing.server_name = incoming.server_name
+
+          AND existing.change_request_id =
+              incoming.change_request_id
+
+          AND existing.patching_status =
+              incoming.patching_status
+
+          AND existing.checkpoint_detail =
+              incoming.checkpoint_detail
+
+      )
+
+      WHEN MATCHED THEN
+
+          UPDATE SET
+
+              existing.application_name =
+                  incoming.application_name,
+
+              existing.environment =
+                  incoming.environment,
+
+              existing.current_stage =
+                  incoming.current_stage,
+
+              existing.remarks =
+                  incoming.remarks,
+
+              existing.precheck_status =
+                  incoming.precheck_status,
+
+              existing.precheck_time =
+                  SYSTIMESTAMP,
+
+              existing.last_checked_time =
+                  SYSTIMESTAMP
+
+          WHERE
+
+              existing.precheck_status <>
+                  incoming.precheck_status
+
+              OR (
+                  existing.remarks IS NULL
+                  AND incoming.remarks IS NOT NULL
+              )
+
+              OR (
+                  existing.remarks IS NOT NULL
+                  AND incoming.remarks IS NULL
+              )
+
+              OR (
+                  existing.remarks IS NOT NULL
+                  AND incoming.remarks IS NOT NULL
+                  AND DBMS_LOB.COMPARE(
+                      existing.remarks,
+                      incoming.remarks
+                  ) <> 0
+              )
+
+      WHEN NOT MATCHED THEN
+
+          INSERT (
+
+              application_name,
+              server_name,
+              environment,
+              change_request_id,
+              current_stage,
+              patching_status,
+              checkpoint_detail,
+              remarks,
+              precheck_status,
+              postcheck_status,
+              precheck_time,
+              last_checked_time
+
+          )
+
+          VALUES (
+
+              incoming.application_name,
+              incoming.server_name,
+              incoming.environment,
+              incoming.change_request_id,
+              incoming.current_stage,
+              incoming.patching_status,
+              incoming.checkpoint_detail,
+              incoming.remarks,
+              incoming.precheck_status,
+              incoming.postcheck_status,
+              SYSTIMESTAMP,
+              SYSTIMESTAMP
+
+          )
+
+
+# =====================================================
+# Prepare Oracle Record ID Query
+# =====================================================
+
+- name: Set patching record ID query
+  ansible.builtin.set_fact:
+    select_patching_id_query: |
+      SELECT id
+      FROM dmz_servers_patching
+      WHERE server_name = :server_name
+      AND change_request_id = :change_request_id
+      AND patching_status = :patching_status
+      AND checkpoint_detail = :checkpoint_detail
+
+
+# =====================================================
+# Execute Oracle MERGE Query
+# =====================================================
+
+- name: Insert or update patching status in Oracle
+  ansible.builtin.command:
+    argv:
+      - "{{ ansible_playbook_python }}"
+      - "-"
+
+    stdin: |
+      import os
+      import sys
+      import json
+      import oracledb
+
+      try:
+
+          # =============================================
+          # Load Database Configuration
+          # =============================================
+
+          dsn = oracledb.makedsn(
+              os.environ["DB_HOST"],
+              int(os.environ["DB_PORT"]),
+              service_name=os.environ["DB_SERVICE"]
+          )
+
+          patching_data = json.loads(
+              os.environ["PATCHING_DATA"]
+          )
+
+
+          # =============================================
+          # Connect to Oracle Database
+          # =============================================
+
+          with oracledb.connect(
+              user=os.environ["DB_USER"],
+              password=os.environ["DB_PASSWORD"],
+              dsn=dsn
+          ) as connection:
+
+              with connection.cursor() as cursor:
+
+
+                  # =====================================
+                  # Configure CLOB Bind Variable
+                  # =====================================
+
+                  cursor.setinputsizes(
+                      remarks=oracledb.DB_TYPE_CLOB
+                  )
+
+
+                  # =====================================
+                  # Execute Oracle MERGE
+                  # =====================================
+
+                  cursor.execute(
+                      os.environ["INSERT_PATCHING_QUERY"],
+                      patching_data
+                  )
+
+                  affected_rows = cursor.rowcount
+
+                  if affected_rows not in (0, 1):
+
+                      raise RuntimeError(
+                          f"Unexpected affected rows: "
+                          f"{affected_rows}"
+                      )
+
+
+                  # =====================================
+                  # Retrieve Patching Record ID
+                  # =====================================
+
+                  lookup_data = {
+
+                      "server_name":
+                          patching_data["server_name"],
+
+                      "change_request_id":
+                          patching_data["change_request_id"],
+
+                      "patching_status":
+                          patching_data["patching_status"],
+
+                      "checkpoint_detail":
+                          patching_data["checkpoint_detail"]
+
+                  }
+
+                  with connection.cursor() as lookup_cursor:
+
+                      lookup_cursor.execute(
+                          os.environ["SELECT_PATCHING_ID_QUERY"],
+                          lookup_data
+                      )
+
+                      record = lookup_cursor.fetchone()
+
+                  if record is None:
+
+                      raise RuntimeError(
+                          "Patching record ID not found"
+                      )
+
+                  patching_id = int(record[0])
+
+
+                  # =====================================
+                  # Commit Database Transaction
+                  # =====================================
+
+                  connection.commit()
+
+
+                  # =====================================
+                  # Return Database Operation Result
+                  # =====================================
+
+                  result = {
+
+                      "rowcount": affected_rows,
+
+                      "query_result": [
+                          {
+                              "id": patching_id
+                          }
+                      ],
+
+                      "status": "Success",
+
+                      "operation": (
+                          "Inserted or Updated"
+                          if affected_rows == 1
+                          else "No Change - Existing Status Retained"
+                      )
+
+                  }
+
+                  print(json.dumps(result))
+
+
+      except Exception as error:
+
+          print(
+              str(error).replace(
+                  os.environ["DB_PASSWORD"],
+                  "********"
+              ),
+              file=sys.stderr
+          )
+
+          sys.exit(1)
+
+  environment:
+    DB_HOST: "{{ db_host }}"
+    DB_PORT: "{{ db_port | string }}"
+    DB_SERVICE: "{{ db_service }}"
+    DB_USER: "{{ db_user }}"
+    DB_PASSWORD: "{{ db_password }}"
+
+    PATCHING_DATA: "{{ patching_data | to_json }}"
+
+    INSERT_PATCHING_QUERY: "{{ insert_patching_query }}"
+
+    SELECT_PATCHING_ID_QUERY: "{{ select_patching_id_query }}"
+
+  delegate_to: localhost
+  connection: local
+  become: false
+
+  register: oracle_database_update
+
+  changed_when: >-
+    oracle_database_update.rc == 0
+    and
+    (
+      (oracle_database_update.stdout | from_json).rowcount
+      | int
+    ) > 0
+
+  failed_when: false
+  no_log: true
+
+  vars:
+    ansible_python_interpreter: "{{ ansible_playbook_python }}"
+
+
+# =====================================================
+# Display Oracle Database Error
+# =====================================================
+
+- name: Display Oracle database update error
+  ansible.builtin.fail:
+    msg: >-
+      ERROR - Oracle database update failed
+      for {{ inventory_hostname }}.
+      {{
+        oracle_database_update.stderr
+        | default('Unknown Oracle database error', true)
+        | replace(db_password, '********')
+      }}
+
+  when:
+    - oracle_database_update.rc | default(1) | int != 0
+
+
+# =====================================================
+# Convert Oracle Result to Ansible Dictionary
+# =====================================================
+
+- name: Set database update result
+  ansible.builtin.set_fact:
+    database_update: >-
+      {{
+        oracle_database_update.stdout | from_json
+      }}
+
+
+# =====================================================
+# Validate Database Operation
+# =====================================================
+
+- name: Validate database operation
+  ansible.builtin.assert:
+    that:
+      - database_update.rowcount | int in [0, 1]
+      - database_update.status == 'Success'
+      - database_update.query_result | length == 1
+
+    fail_msg: >-
+      ERROR - Unexpected database operation result
+      for {{ inventory_hostname }}
+
+    success_msg: "Database operation completed successfully"
+
+
+# =====================================================
+# Capture Patching Record ID
+# =====================================================
+
+- name: Capture patching record ID
+  ansible.builtin.set_fact:
+    patching_id: "{{ database_update.query_result[0].id }}"
+
+
+# =====================================================
+# Display Database Update Status
+# =====================================================
+
+- name: Display database update status
+  ansible.builtin.debug:
+    msg:
+      - "Server: {{ inventory_hostname }}"
+      - "Change Request: {{ change_request_id }}"
+      - "Checkpoint: {{ db_patching_status }}"
+      - "Checkpoint Detail: {{ patching_data.checkpoint_detail }}"
+      - "Precheck Status: {{ db_precheck_status }}"
+      - "Patching ID: {{ patching_id }}"
+      - >-
+        Database Operation: {{
+          'Inserted or Updated'
+          if (database_update.rowcount | int) == 1
+          else 'No Change - Existing Status Retained'
+        }}

@@ -1,0 +1,330 @@
+---
+- name: Insert or update DMZ server patching data
+  hosts: localhost
+  connection: local
+  gather_facts: false
+
+  vars:
+    db_host: "104.196.221.184"
+    db_port: 5432
+    db_name: "reporting"
+    db_user: "postgres"
+    db_password: "Reporting@123"
+
+  tasks:
+
+    # =====================================================
+    # Set Patching Data
+    # =====================================================
+
+    - name: Set fact - Server patching information
+      ansible.builtin.set_fact:
+        patching_data:
+
+          application_name: "APP1"
+          server_name: "linuxserver01"
+          environment: "Dev"
+
+          os_family: "Linux"
+          os_name: "Red Hat Enterprise Linux"
+          os_version: "9.6"
+
+          f5_device_name: "f5.example.com"
+          f5_pool_status: "Disabled"
+
+          current_stage: "Precheck"
+          patching_status: "Patching Failed"
+
+          remarks: "/var filesystem utilization is 95%"
+
+          precheck_status: "Success"
+          postcheck_status: "Pending"
+
+          reboot_time_precheck: "2026-12-10 08:30:00-06:00"
+          reboot_time_postcheck: null
+
+          precheck_time: "2026-12-17 16:30:00-06:00"
+          postcheck_time: null
+
+          change_request_id: "CHG000001"
+
+
+    # =====================================================
+    # Set Fact - Insert or Update Query
+    # =====================================================
+
+    - name: Set fact - Insert or update patching data query
+      ansible.builtin.set_fact:
+        insert_patching_query: |
+          INSERT INTO public.dmz_servers_patching (
+
+              application_name,
+              server_name,
+              environment,
+
+              os_family,
+              os_name,
+              os_version,
+
+              f5_device_name,
+              f5_pool_status,
+
+              current_stage,
+              patching_status,
+
+              remarks,
+
+              precheck_status,
+              postcheck_status,
+
+              reboot_time_precheck,
+              reboot_time_postcheck,
+
+              precheck_time,
+              postcheck_time,
+
+              change_request_id
+
+          )
+
+          VALUES (
+
+              %(application_name)s,
+              %(server_name)s,
+              %(environment)s,
+
+              %(os_family)s,
+              %(os_name)s,
+              %(os_version)s,
+
+              %(f5_device_name)s,
+              %(f5_pool_status)s,
+
+              %(current_stage)s,
+              %(patching_status)s,
+
+              %(remarks)s,
+
+              %(precheck_status)s,
+              %(postcheck_status)s,
+
+              %(reboot_time_precheck)s,
+              %(reboot_time_postcheck)s,
+
+              %(precheck_time)s,
+              %(postcheck_time)s,
+
+              %(change_request_id)s
+
+          )
+
+          ON CONFLICT (
+              server_name,
+              change_request_id
+          )
+
+          DO UPDATE SET
+
+              application_name = %(application_name)s,
+              environment = %(environment)s,
+
+              os_family = %(os_family)s,
+              os_name = %(os_name)s,
+              os_version = %(os_version)s,
+
+              f5_device_name = %(f5_device_name)s,
+              f5_pool_status = %(f5_pool_status)s,
+
+              current_stage = %(current_stage)s,
+              patching_status = %(patching_status)s,
+
+              remarks = %(remarks)s,
+
+              precheck_status = %(precheck_status)s,
+              postcheck_status = %(postcheck_status)s,
+
+              reboot_time_precheck = %(reboot_time_precheck)s,
+              reboot_time_postcheck = %(reboot_time_postcheck)s,
+
+              precheck_time = %(precheck_time)s,
+              postcheck_time = %(postcheck_time)s
+
+          RETURNING id;
+
+
+    # =====================================================
+    # Insert or Update Data into Main Table
+    # =====================================================
+
+    - name: Insert or update server patching data
+      community.postgresql.postgresql_query:
+        login_host: "{{ db_host }}"
+        login_port: "{{ db_port }}"
+        login_db: "{{ db_name }}"
+        login_user: "{{ db_user }}"
+        login_password: "{{ db_password }}"
+        ssl_mode: require
+
+        query: "{{ insert_patching_query }}"
+        named_args: "{{ patching_data }}"
+
+      register: insert_result
+      changed_when: insert_result.rowcount | int > 0
+      no_log: true
+
+
+    # =====================================================
+    # Display Database Operation Status
+    # =====================================================
+
+    - name: Display database operation status
+      ansible.builtin.debug:
+        msg: "Patching record successfully inserted or updated."
+
+
+    # =====================================================
+    # Retrieve Main Table Record
+    # =====================================================
+
+    - name: Retrieve main table record
+      community.postgresql.postgresql_query:
+        login_host: "{{ db_host }}"
+        login_port: "{{ db_port }}"
+        login_db: "{{ db_name }}"
+        login_user: "{{ db_user }}"
+        login_password: "{{ db_password }}"
+        ssl_mode: require
+
+        query: |
+          SELECT *
+          FROM public.dmz_servers_patching
+          WHERE server_name = %(server_name)s
+          AND change_request_id = %(change_request_id)s;
+
+        named_args:
+          server_name: "{{ patching_data.server_name }}"
+          change_request_id: "{{ patching_data.change_request_id }}"
+
+      register: main_table_result
+      changed_when: false
+      no_log: true
+
+
+    # =====================================================
+    # Retrieve Logs Table Records
+    # =====================================================
+
+    - name: Retrieve automatically generated logs
+      community.postgresql.postgresql_query:
+        login_host: "{{ db_host }}"
+        login_port: "{{ db_port }}"
+        login_db: "{{ db_name }}"
+        login_user: "{{ db_user }}"
+        login_password: "{{ db_password }}"
+        ssl_mode: require
+
+        query: |
+          SELECT *
+          FROM public.dmz_servers_patching_logs
+          WHERE server_name = %(server_name)s
+          AND change_request_id = %(change_request_id)s
+          ORDER BY log_id;
+
+        named_args:
+          server_name: "{{ patching_data.server_name }}"
+          change_request_id: "{{ patching_data.change_request_id }}"
+
+      register: logs_table_result
+      changed_when: false
+      no_log: true
+
+
+    # =====================================================
+    # Validate Records
+    # =====================================================
+
+    - name: Validate main and logs table records
+      ansible.builtin.assert:
+        that:
+          - main_table_result.query_result | length == 1
+          - logs_table_result.query_result | length >= 1
+
+        success_msg: "Main table and logs table validated successfully."
+        fail_msg: "Main table or historical logging validation failed."
+
+
+    # =====================================================
+    # Validate Updated Data
+    # =====================================================
+
+    - name: Validate updated patching information
+      ansible.builtin.assert:
+        that:
+          - >-
+            main_table_result.query_result[0].f5_pool_status
+            == patching_data.f5_pool_status
+          - >-
+            main_table_result.query_result[0].precheck_status
+            == patching_data.precheck_status
+          - >-
+            main_table_result.query_result[0].postcheck_status
+            == patching_data.postcheck_status
+          - >-
+            main_table_result.query_result[0].patching_status
+            == patching_data.patching_status
+          - >-
+            main_table_result.query_result[0].current_stage
+            == patching_data.current_stage
+
+        success_msg: "Updated patching information validated successfully."
+        fail_msg: "Database values do not match supplied patching data."
+
+
+    # =====================================================
+    # Capture Patching ID
+    # =====================================================
+
+    - name: Set fact - Patching ID
+      ansible.builtin.set_fact:
+        patching_id: "{{ main_table_result.query_result[0].id }}"
+
+
+    # =====================================================
+    # Display Results
+    # =====================================================
+
+    - name: Display main table record
+      ansible.builtin.debug:
+        var: main_table_result.query_result
+
+    - name: Display logs table records
+      ansible.builtin.debug:
+        var: logs_table_result.query_result
+
+    - name: Display patching record summary
+      ansible.builtin.debug:
+        msg:
+          - "Patching ID: {{ patching_id }}"
+          - "Server Name: {{ patching_data.server_name }}"
+          - "Change Request: {{ patching_data.change_request_id }}"
+          - "F5 Pool Status: {{ patching_data.f5_pool_status }}"
+          - "Precheck Status: {{ patching_data.precheck_status }}"
+          - "Postcheck Status: {{ patching_data.postcheck_status }}"
+          - "Patching Status: {{ patching_data.patching_status }}"
+          - "Main Records: {{ main_table_result.query_result | length }}"
+          - "Historical Logs: {{ logs_table_result.query_result | length }}"
+
+
+    # =====================================================
+    # Publish Patching Information for AAP Workflow
+    # =====================================================
+
+    - name: Publish patching information
+      ansible.builtin.set_stats:
+        data:
+          patching_id: "{{ patching_id | int }}"
+          server_name: "{{ patching_data.server_name }}"
+          change_request_id: "{{ patching_data.change_request_id }}"
+          application_name: "{{ patching_data.application_name }}"
+          application_env: "{{ patching_data.environment }}"
+        per_host: false

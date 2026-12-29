@@ -1,0 +1,56 @@
+<!DOCTYPE html>
+<html>
+
+<head>
+    <meta charset="UTF-8">
+</head>
+
+<body style="font-family: Arial, sans-serif; font-size: 14px;">
+
+    <p>Hi Monitoring Team,</p>
+
+    <p>{{ notification_message | e }}</p>
+
+    <table style="border-collapse: collapse; width: 100%;"
+           border="1" cellpadding="10">
+
+        <thead>
+            <tr style="background-color: #1F4E78; color: #FFFFFF;">
+                <th>Application Name</th>
+                <th>Application Env</th>
+                <th>Server</th>
+                <th>Environment</th>
+                <th>Reason for suppressing the alert</th>
+            </tr>
+        </thead>
+
+        <tbody>
+            {% for item in application_servers %}
+
+            <tr style="text-align: center;
+                       background-color: {{ loop.cycle('#FFFFFF', '#F2F2F2') }};">
+
+                <td>{{ application_name | e }}</td>
+                <td>{{ application_env | e }}</td>
+                <td>{{ item | e }}</td>
+                <td>{{ application_env | e }}</td>
+                <td>{{ patching_reason | e }}</td>
+
+            </tr>
+
+            {% endfor %}
+        </tbody>
+
+    </table>
+
+    <p>
+        Regards,<br>
+        Automation Team
+    </p>
+
+    <p style="font-size: 11px; color: #777777;">
+        This is an automated email notification.
+    </p>
+
+</body>
+</html>

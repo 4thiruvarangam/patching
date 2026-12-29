@@ -1,0 +1,200 @@
+---
+# =====================================================
+# Checkpoint 1 - Load Database Configuration
+# =====================================================
+
+- name: Load database configuration
+  ansible.builtin.include_vars:
+    file: "{{ playbook_dir }}/vars/database_details.yml"
+  no_log: true
+
+
+# =====================================================
+# Checkpoint 2 - Retrieve Package Manager from Oracle
+# =====================================================
+
+- name: Retrieve package manager from Oracle
+  opitzconsulting.ansible_oracle.oracle_sql:
+    hostname: "{{ db_host }}"
+    port: "{{ db_port }}"
+    service_name: "{{ db_service }}"
+    user: "{{ db_user }}"
+    password: "{{ db_password }}"
+
+    sql: |-
+      SELECT DBMS_LOB.SUBSTR(dsp.REMARKS, 4000, 1) AS REMARKS
+      FROM ANSIBLE_DEV.DMZ_SERVERS_PATCHING dsp
+      WHERE dsp.SERVER_NAME = '{{ inventory_hostname | replace("'", "''") }}'
+        AND dsp.CHECKPOINT_DETAIL = 'Package Manager Check'
+        AND dsp.PRECHECK_STATUS = 'Success'
+        AND UPPER(TRIM(dsp.CURRENT_STAGE)) = 'PRE CHECK'
+      ORDER BY dsp.LAST_CHECKED_TIME DESC NULLS LAST, dsp.ID DESC
+      FETCH FIRST 1 ROW ONLY
+
+  delegate_to: localhost
+  become: false
+  register: oracle_package_manager_result
+  changed_when: false
+  #no_log: true
+
+- name: Display Oracle query result
+  ansible.builtin.debug:
+    var: oracle_package_manager_result.msg
+
+
+# =====================================================
+# Checkpoint 3 - Validate Database Query Result
+# =====================================================
+
+- name: Validate package manager database result
+  ansible.builtin.assert:
+    that:
+      - oracle_package_manager_result.msg is defined
+      - oracle_package_manager_result.msg | flatten | length == 1
+    fail_msg: >-
+      Package Manager Check record not found or invalid
+      for {{ inventory_hostname }}
+
+
+# =====================================================
+# Checkpoint 4 - Extract Package Manager
+# =====================================================
+
+- name: Extract package manager from database remarks
+  ansible.builtin.set_fact:
+    patching_package_manager: >-
+      {{
+        oracle_package_manager_result.msg
+        | flatten
+        | first
+        | regex_replace('(?i)^Package Manager:\s*', '')
+        | trim
+        | lower
+      }}
+
+
+# =====================================================
+# Checkpoint 5 - Validate Package Manager
+# =====================================================
+
+- name: Validate supported package manager
+  ansible.builtin.assert:
+    that:
+      - patching_package_manager in ['yum', 'dnf']
+    fail_msg: >-
+      Unsupported package manager
+      {{ patching_package_manager }}
+      for {{ inventory_hostname }}
+
+
+- name: Display package manager information
+  ansible.builtin.debug:
+    msg:
+      - "Server: {{ inventory_hostname }}"
+      - "Package Manager: {{ patching_package_manager }}"
+      - "Source: Oracle Database"
+
+
+# =====================================================
+# Checkpoint 6 - Clean Package Manager Cache
+# =====================================================
+
+- name: Clean package manager cache
+  ansible.builtin.command:
+    argv:
+      - "{{ patching_package_manager }}"
+      - clean
+      - all
+  become: true
+  register: cache_cleanup
+  changed_when: true
+
+
+# =====================================================
+# Checkpoint 7 - Update All Packages
+# =====================================================
+
+- name: Update all installed packages
+  ansible.builtin.command:
+    argv:
+      - "{{ patching_package_manager }}"
+      - "-y"
+      - update
+  environment:
+    LC_ALL: C
+    LANG: C
+  become: true
+  register: patching_result
+  changed_when: >-
+    patching_result.rc == 0 and
+    'Nothing to do' not in patching_result.stdout and
+    'No packages marked for update' not in patching_result.stdout
+  failed_when: patching_result.rc != 0
+
+
+# =====================================================
+# Checkpoint 8 - Check Reboot Requirement
+# =====================================================
+
+- name: Check if reboot is required
+  ansible.builtin.command:
+    argv: >-
+      {{
+        ['needs-restarting', '-r']
+        if patching_package_manager == 'yum'
+        else ['dnf', 'needs-restarting', '-r']
+      }}
+  become: true
+  register: reboot_required
+  changed_when: false
+  failed_when: reboot_required.rc not in [0, 1]
+
+
+- name: Display reboot requirement
+  ansible.builtin.debug:
+    msg: >-
+      Reboot required:
+      {{ 'Yes' if reboot_required.rc == 1 else 'No' }}
+
+
+# =====================================================
+# Checkpoint 9 - Reboot Server
+# =====================================================
+
+- name: Reboot server if required
+  ansible.builtin.reboot:
+    msg: "Reboot initiated by Ansible after patching"
+    connect_timeout: 5
+    reboot_timeout: 900
+    pre_reboot_delay: 5
+    post_reboot_delay: 30
+    test_command: uptime
+  become: true
+  register: reboot_result
+  when: reboot_required.rc == 1
+
+
+# =====================================================
+# Checkpoint 10 - Validate Server Connectivity
+# =====================================================
+
+- name: Validate server connectivity after patching
+  ansible.builtin.wait_for_connection:
+    delay: 5
+    sleep: 10
+    timeout: 300
+
+
+# =====================================================
+# Checkpoint 11 - Display Patching Status
+# =====================================================
+
+- name: Display patching status
+  ansible.builtin.debug:
+    msg:
+      - "Server: {{ inventory_hostname }}"
+      - "Package Manager: {{ patching_package_manager }}"
+      - "Patching Status: Success"
+      - "Packages Updated: {{ patching_result.changed }}"
+      - "Reboot Required: {{ reboot_required.rc == 1 }}"
+      - "Reboot Completed: {{ reboot_result.rebooted | default(false) }}"

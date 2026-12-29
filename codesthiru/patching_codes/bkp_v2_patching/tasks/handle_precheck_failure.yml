@@ -1,0 +1,57 @@
+---
+# =====================================================
+# Display Validation Result
+# =====================================================
+
+- name: Print precheck validation result
+  ansible.builtin.debug:
+    msg: >-
+      {{
+        validation_message
+        | default(validation_error | default('Validation failed'))
+      }}
+
+
+# =====================================================
+# Update Database
+# =====================================================
+
+- name: Update precheck validation status in database
+  ansible.builtin.include_tasks:
+    file: "{{ playbook_dir }}/tasks/update_patching_status.yml"
+
+  vars:
+    db_current_stage: "Pre Check"
+
+    db_patching_status: >-
+      {{
+        validation_checkpoint | default('Patching Failed')
+      }}
+
+    db_checkpoint_detail: >-
+      {{
+        validation_checkpoint_detail | default('')
+      }}
+
+    db_precheck_status: >-
+      {{
+        validation_status | default('Failed')
+      }}
+
+    db_remarks: >-
+      {{
+        validation_message
+        | default(validation_error | default('Validation failed'))
+      }}
+
+
+# =====================================================
+# Stop Server Execution on Failure
+# =====================================================
+
+- name: Stop server execution on precheck failure
+  ansible.builtin.meta: end_host
+
+  when:
+    - (validation_status | default('Failed')) == 'Failed'
+    - validation_stop_on_failure | default(true) | bool

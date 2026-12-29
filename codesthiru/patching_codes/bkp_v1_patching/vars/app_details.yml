@@ -1,0 +1,90 @@
+---
+smtp_host: smtp.gmail.com
+smtp_port: 587
+smtp_secure: starttls
+
+smtp_username: thiruvarangam.t@gmail.com
+sender_email: automation@example.com
+
+monitoring_team:
+  - thiruvarangam.t@gmail.com
+  - thiruvarangam.t@gmail.com
+
+applications:
+
+  APP1:
+    email_contacts:
+      - thiruvarangam.t@gmail.com
+
+    environments:
+      Non-Prod:
+        load_balaner:
+          - non_prod_app1_lb
+        servers:
+          - 34.136.225.110
+
+      Prod:
+        load_balaner:
+          - prod_app1_lb      
+        servers:
+          - prod_app1_server01
+          - prod_app1_server01
+
+  APP2:
+    email_contacts:
+      - thiruvarangam.t@gmail.com
+
+    environments:
+      Non-Prod:
+        load_balaner:
+          - non_prod_app2_lb      
+        servers:
+          - non_prod_app2_server01
+          - non_prod_app2_server01
+      Prod:
+        load_balaner:
+          - prod_app2_lb      
+        servers:
+          - prod_app2_server01
+          - prod_app2_server01          
+
+  APP3:
+    email_contacts:
+      - thiruvarangam.t@gmail.com
+
+    environments:
+      Non-Prod:
+        load_balaner:
+          - non_prod_app3_lb      
+        servers:
+          - non_prod_app3_server01
+          - non_prod_app3_server01
+      Prod:
+        load_balaner:
+          - prod_app3_lb      
+        servers:
+          - prod_app3_server01
+          - prod_app3_server01          
+
+
+monitoring_notifications:
+
+  disable_monitor:
+    subject: "Disable the monitor"
+    message: "Please suppress monitoring alerts for the following servers."
+
+  enable_monitor:
+    subject: "Enable the monitor"
+    message: "Please resume monitoring alerts for the following servers."
+
+application_notifications:
+
+  patch_start_notification:
+    subject: "Scheduled OS patching is going to start"
+    message: "We are going to start the scheduled patching."
+
+  patch_completion_notification:
+    subject: "Scheduled OS patching is completed"
+    message: "The scheduled OS patching has been completed."
+
+patching_reason: "Scheduled OS Patching"

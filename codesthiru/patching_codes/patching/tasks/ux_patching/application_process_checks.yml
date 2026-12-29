@@ -1,0 +1,184 @@
+---
+# Include from main.yml after loading app_details.yml.
+# Required inputs: application_name, application_env and the existing DB handler inputs.
+- name: Select the application environment
+  ansible.builtin.set_fact:
+    app_check_config: >-
+      {{ (applications | default({})).get(application_name, {})
+         .get('environments', {}).get(application_env, {}) }}
+    service_validation_results: []
+    process_validation_results: []
+
+- name: Check inventory membership and list formats
+  ansible.builtin.set_fact:
+    app_check_member: >-
+      {{ inventory_hostname in app_check_config.get('servers', [])
+         or (ansible_host | default(inventory_hostname)) in app_check_config.get('servers', []) }}
+    app_check_lists_valid: >-
+      {{ app_check_config.get('service', []) is sequence
+         and app_check_config.get('service', []) is not string
+         and app_check_config.get('service', []) is not mapping
+         and app_check_config.get('process', []) is sequence
+         and app_check_config.get('process', []) is not string
+         and app_check_config.get('process', []) is not mapping }}
+
+- name: Normalize configured names and remove duplicates
+  ansible.builtin.set_fact:
+    services_to_check: >-
+      {{ app_check_config.get('service', []) | map('trim') | reject('equalto', '')
+         | map('regex_replace', '[.]service$', '') | reject('equalto', '')
+         | unique(case_sensitive=true) | list if app_check_member and app_check_lists_valid else [] }}
+    processes_to_check: >-
+      {{ app_check_config.get('process', []) | map('trim') | reject('equalto', '')
+         | unique(case_sensitive=true) | list if app_check_member and app_check_lists_valid else [] }}
+    app_check_prefix: "{{ application_name }} {{ application_env }}"
+
+- name: Identify missing or invalid check configuration
+  ansible.builtin.set_fact:
+    app_check_error: >-
+      {{ 'Application or environment missing' if not app_check_config
+         else 'Host is absent from the selected server list' if not app_check_member
+         else 'service and process must be YAML lists' if not app_check_lists_valid
+         else 'No services or processes configured' if not (services_to_check or processes_to_check)
+         else '' }}
+
+- name: Record application check configuration in Oracle
+  ansible.builtin.include_tasks:
+    file: "{{ playbook_dir }}/tasks/handle_precheck_failure.yml"
+  vars:
+    validation_checkpoint: "Application Configuration {{ app_check_prefix }}"
+    validation_checkpoint_detail: ""
+    validation_status: "{{ 'Failed' if app_check_error else 'Success' }}"
+    validation_message: "{{ app_check_error or 'Application checks configured' }}"
+    validation_stop_on_failure: false
+
+# A running daemon must have both ActiveState=active and SubState=running.
+- name: Query systemd services on the managed host
+  ansible.builtin.command:
+    argv:
+      - systemctl
+      - show
+      - --no-pager
+      - --property=LoadState,ActiveState,SubState
+      - "--"
+      - "{{ item }}.service"
+  environment:
+    LC_ALL: C
+  loop: "{{ services_to_check }}"
+  register: app_service_probe
+  changed_when: false
+  failed_when: false
+  ignore_unreachable: true
+  timeout: 30
+  ignore_errors: true
+
+- name: Collect service states
+  ansible.builtin.set_fact:
+    service_validation_results: >-
+      {{ service_validation_results + [{
+        'kind': 'Service', 'name': item.item, 'service': item.item,
+        'return_code': item.rc | default(99), 'status': state,
+        'reason': (lines | join(', ')) if probe_ok else
+          (item.stderr | default(item.msg | default('Unable to query systemd'), true))
+      }] }}
+  vars:
+    lines: "{{ item.stdout_lines | default([]) }}"
+    probe_ok: "{{ (item.rc | default(99) | int) == 0 and lines | length > 0 }}"
+    state: >-
+      {{ 'Check Failed' if not probe_ok
+         else 'Not Found' if 'LoadState=not-found' in lines
+         else 'Running' if 'ActiveState=active' in lines and 'SubState=running' in lines
+         else 'Not Running' }}
+  loop: "{{ app_service_probe.results | default([]) }}"
+  loop_control:
+    label: "{{ item.item }}"
+
+# Match the executable or a shell script argument at the start of the command.
+# Do not count commands such as "grep appservice.sh" or "tail appservice.sh".
+- name: Check configured process names on the managed host
+  ansible.builtin.command:
+    argv:
+      - pgrep
+      - "-f"
+      - "--"
+      - >-
+        {{ '^' ~ (shell_prefix if item.endswith('.sh') else '')
+           ~ ('([^[:space:]]*/)?' if '/' not in item else '')
+           ~ (item | regex_escape) ~ '([[:space:]]|$)' }}
+  vars:
+    shell_prefix: '(([^[:space:]]*/)?(sh|bash|dash|ksh|zsh)([[:space:]]+-[^[:space:]]+)*[[:space:]]+)?'
+  environment:
+    LC_ALL: C
+  loop: "{{ processes_to_check }}"
+  register: process_health_check
+  changed_when: false
+  failed_when: false
+  ignore_unreachable: true
+  timeout: 30
+  ignore_errors: true
+
+- name: Collect process states and PIDs
+  ansible.builtin.set_fact:
+    process_validation_results: >-
+      {{ process_validation_results + [{
+        'kind': 'Process', 'name': item.item, 'process': item.item,
+        'return_code': rc, 'status': state, 'process_ids': pids,
+        'process_count': pids | length,
+        'reason': ('PIDs ' ~ (pids | join(', '))) if state == 'Running'
+          else 'No matching process' if state == 'Not Running'
+          else (item.stderr | default(item.msg | default('Unable to run pgrep'), true))
+      }] }}
+  vars:
+    rc: "{{ item.rc | default(99) | int }}"
+    pids: "{{ item.stdout_lines | default([]) if rc == 0 else [] }}"
+    state: >-
+      {{ 'Running' if rc == 0 and pids | length > 0
+         else 'Not Running' if rc == 1 else 'Check Failed' }}
+  loop: "{{ process_health_check.results | default([]) }}"
+  loop_control:
+    label: "{{ item.item }}"
+
+# Keep the Oracle MERGE key stable when the status or PID changes.
+- name: Record each service and process in Oracle
+  ansible.builtin.include_tasks:
+    file: "{{ playbook_dir }}/tasks/handle_precheck_failure.yml"
+  vars:
+    validation_checkpoint: "{{ app_result.kind }} Check {{ app_check_prefix }} {{ app_result.name }}"
+    validation_checkpoint_detail: ""
+    validation_status: "{{ 'Success' if app_result.status == 'Running' else 'Failed' }}"
+    validation_message: "{{ app_result.name }} | {{ app_result.status }} | {{ app_result.reason }}"
+    validation_stop_on_failure: false
+  loop: "{{ service_validation_results + process_validation_results }}"
+  loop_control:
+    loop_var: app_result
+    label: "{{ app_result.kind }} {{ app_result.name }}"
+
+- name: Group running and failed checks
+  ansible.builtin.set_fact:
+    running_processes: "{{ process_validation_results | selectattr('status', 'equalto', 'Running') | list }}"
+    failed_processes: "{{ process_validation_results | rejectattr('status', 'equalto', 'Running') | list }}"
+    running_services: "{{ service_validation_results | selectattr('status', 'equalto', 'Running') | list }}"
+    failed_services: "{{ service_validation_results | rejectattr('status', 'equalto', 'Running') | list }}"
+
+- name: Determine application health
+  ansible.builtin.set_fact:
+    process_validation_status: >-
+      {{ 'Skipped' if not processes_to_check else 'Healthy'
+         if running_processes | length == processes_to_check | length else 'Unhealthy' }}
+    service_validation_status: >-
+      {{ 'Skipped' if not services_to_check else 'Healthy'
+         if running_services | length == services_to_check | length else 'Unhealthy' }}
+    application_validation_status: >-
+      {{ 'Healthy' if not app_check_error
+         and running_services | length == services_to_check | length
+         and running_processes | length == processes_to_check | length else 'Unhealthy' }}
+
+- name: Display application precheck summary
+  ansible.builtin.debug:
+    msg:
+      server: "{{ inventory_hostname }}"
+      application: "{{ app_check_prefix }}"
+      configuration_error: "{{ app_check_error }}"
+      services: "{{ service_validation_results }}"
+      processes: "{{ process_validation_results }}"
+      overall: "{{ application_validation_status }}"

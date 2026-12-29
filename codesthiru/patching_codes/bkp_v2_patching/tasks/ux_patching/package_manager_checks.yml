@@ -1,0 +1,520 @@
+---
+# =====================================================
+# Initialize Package Manager Validation Parameters
+# =====================================================
+
+- name: Initialize package manager validation status
+  ansible.builtin.set_fact:
+    package_manager_validation_status: false
+    package_manager_lock_status: false
+    rpm_database_validation_status: false
+    installed_packages_validation_status: false
+    package_manager_overall_status: "Pending"
+    detected_package_manager: "Unknown"
+    installed_packages: []
+
+
+# =====================================================
+# Checkpoint 1 - Package Manager Detection
+# =====================================================
+
+- name: Identify available package manager
+  ansible.builtin.shell: |
+    if command -v dnf5 >/dev/null 2>&1; then
+      echo dnf5
+    elif command -v dnf >/dev/null 2>&1; then
+      echo dnf
+    elif command -v yum >/dev/null 2>&1; then
+      echo yum
+    elif command -v zypper >/dev/null 2>&1; then
+      echo zypper
+    else
+      echo Unknown
+      exit 1
+    fi
+
+  register: package_manager_check
+  changed_when: false
+  failed_when: false
+  ignore_unreachable: true
+
+
+# =====================================================
+# Set Detected Package Manager
+# =====================================================
+
+- name: Set detected package manager
+  ansible.builtin.set_fact:
+    detected_package_manager: >-
+      {{
+        package_manager_check.stdout
+        | default('Unknown', true)
+        | trim
+      }}
+
+
+# =====================================================
+# Validate Package Manager
+# =====================================================
+
+- name: Set package manager validation status
+  ansible.builtin.set_fact:
+    package_manager_validation_status: >-
+      {{
+        not (package_manager_check is unreachable)
+        and
+        (package_manager_check.rc | default(1) | int == 0)
+        and
+        (
+          (
+            detected_os_family == 'RedHat'
+            and detected_package_manager in ['dnf5', 'dnf', 'yum']
+          )
+          or
+          (
+            detected_os_family == 'Suse'
+            and detected_package_manager == 'zypper'
+          )
+        )
+      }}
+
+
+# =====================================================
+# Display Package Manager Information
+# =====================================================
+
+- name: Display detected package manager
+  ansible.builtin.debug:
+    msg:
+      - "Server: {{ inventory_hostname }}"
+      - "OS Family: {{ detected_os_family }}"
+      - "Package Manager: {{ detected_package_manager }}"
+      - >-
+        Status: {{
+          'Success'
+          if package_manager_validation_status | bool
+          else 'Failed'
+        }}
+
+
+# =====================================================
+# Update Database - Package Manager Check
+# =====================================================
+
+- name: Update package manager status in database
+  ansible.builtin.include_tasks:
+    file: "{{ playbook_dir }}/tasks/handle_precheck_failure.yml"
+
+  vars:
+    validation_checkpoint: "Package Manager Check"
+    validation_checkpoint_detail: ""
+
+    validation_status: >-
+      {{
+        'Success'
+        if package_manager_validation_status | bool
+        else 'Failed'
+      }}
+
+    validation_message: >-
+      {{
+        'Package Manager: ' ~ detected_package_manager
+        if package_manager_validation_status | bool
+        else
+        'ERROR - Unsupported or unavailable package manager: '
+        ~ detected_package_manager
+      }}
+
+    validation_stop_on_failure: false
+
+
+# =====================================================
+# Checkpoint 2 - Package Manager Lock Detection
+# =====================================================
+
+- name: Check for running package manager processes
+  ansible.builtin.command:
+    argv:
+      - pgrep
+      - -x
+      - "yum|dnf|dnf5|zypper|rpm|rpmdb|apt|apt-get|dpkg|packagekitd"
+
+  register: package_manager_lock_check
+  changed_when: false
+  failed_when: false
+  ignore_unreachable: true
+
+
+# =====================================================
+# Validate Package Manager Lock Status
+# =====================================================
+# pgrep return codes:
+# 0 = Matching processes found
+# 1 = No matching processes found
+# 2 = Syntax error
+# 3 = Fatal error
+# =====================================================
+
+- name: Set package manager lock validation status
+  ansible.builtin.set_fact:
+    package_manager_lock_status: >-
+      {{
+        not (package_manager_lock_check is unreachable)
+        and
+        (package_manager_lock_check.rc | default(99) | int == 1)
+      }}
+
+
+# =====================================================
+# Display Package Manager Lock Status
+# =====================================================
+
+- name: Display package manager lock status
+  ansible.builtin.debug:
+    msg:
+      - "Server: {{ inventory_hostname }}"
+      - "Package Manager: {{ detected_package_manager }}"
+      - "Return Code: {{ package_manager_lock_check.rc | default('Unavailable') }}"
+      - "Process IDs: {{ package_manager_lock_check.stdout_lines | default([]) }}"
+      - >-
+        Status: {{
+          'No running package manager processes'
+          if package_manager_lock_status | bool
+          else 'Package manager processes detected or check failed'
+        }}
+
+
+# =====================================================
+# Update Database - Package Manager Lock Check
+# =====================================================
+
+- name: Update package manager lock status in database
+  ansible.builtin.include_tasks:
+    file: "{{ playbook_dir }}/tasks/handle_precheck_failure.yml"
+
+  vars:
+    validation_checkpoint: "Package Manager Lock Check"
+    validation_checkpoint_detail: ""
+
+    validation_status: >-
+      {{
+        'Success'
+        if package_manager_lock_status | bool
+        else 'Failed'
+      }}
+
+    validation_message: >-
+      {{
+        'No running package manager processes detected'
+        if package_manager_lock_status | bool
+        else
+        'ERROR - Running package manager processes detected | PID: '
+        ~ (package_manager_lock_check.stdout_lines | default([]) | join(', '))
+        if (package_manager_lock_check.rc | default(99) | int == 0)
+        else
+        'ERROR - Unable to validate package manager lock status | '
+        ~ (
+          package_manager_lock_check.stderr
+          | default(
+              package_manager_lock_check.msg
+              | default('Unknown error'),
+              true
+            )
+        )
+      }}
+
+    validation_stop_on_failure: false
+
+
+# =====================================================
+# Checkpoint 3 - RPM Database Verification
+# =====================================================
+
+- name: Verify RPM database integrity
+  ansible.builtin.command:
+    argv:
+      - timeout
+      - --kill-after=5s
+      - 120s
+      - rpm
+      - --verifydb
+
+  environment:
+    LC_ALL: C
+
+  register: rpm_database_check
+  changed_when: false
+  failed_when: false
+  ignore_errors: true
+  ignore_unreachable: true
+
+  async: 140
+  poll: 5
+
+
+# =====================================================
+# Validate RPM Database
+# =====================================================
+
+- name: Set RPM database validation status
+  ansible.builtin.set_fact:
+    rpm_database_validation_status: >-
+      {{
+        not (rpm_database_check is unreachable)
+        and not (rpm_database_check is failed)
+        and
+        (rpm_database_check.rc | default(1) | int == 0)
+      }}
+
+
+# =====================================================
+# Display RPM Database Validation Status
+# =====================================================
+
+- name: Display RPM database validation results
+  ansible.builtin.debug:
+    msg:
+      - "Server: {{ inventory_hostname }}"
+      - "Return Code: {{ rpm_database_check.rc | default('Unavailable') }}"
+      - "Output: {{ rpm_database_check.stdout | default('') }}"
+      - "Errors: {{ rpm_database_check.stderr | default('') }}"
+      - >-
+        RPM Database Status: {{
+          'Healthy'
+          if rpm_database_validation_status | bool
+          else 'Unhealthy'
+        }}
+
+
+# =====================================================
+# Update Database - RPM Database Check
+# =====================================================
+
+- name: Update RPM database validation status in database
+  ansible.builtin.include_tasks:
+    file: "{{ playbook_dir }}/tasks/handle_precheck_failure.yml"
+
+  vars:
+    validation_checkpoint: "RPM Database Check"
+    validation_checkpoint_detail: ""
+
+    validation_status: >-
+      {{
+        'Success'
+        if rpm_database_validation_status | bool
+        else 'Failed'
+      }}
+
+    validation_message: >-
+      {{
+        'RPM database integrity verification successful'
+        if rpm_database_validation_status | bool
+        else
+        'ERROR - RPM database verification failed | '
+        ~ (
+          rpm_database_check.stderr
+          | default(
+              rpm_database_check.msg
+              | default('Unknown error'),
+              true
+            )
+        )
+      }}
+
+    validation_stop_on_failure: false
+
+
+# =====================================================
+# Checkpoint 4 - Installed Packages Collection
+# =====================================================
+
+- name: Collect installed RPM packages
+  ansible.builtin.command:
+    argv:
+      - timeout
+      - --kill-after=5s
+      - 120s
+      - rpm
+      - -qa
+      - --qf
+      - '%{NAME}|%{EPOCHNUM}|%{VERSION}|%{RELEASE}|%{ARCH}\n'
+
+  environment:
+    LC_ALL: C
+
+  register: installed_packages_check
+  changed_when: false
+  failed_when: false
+  ignore_errors: true
+  ignore_unreachable: true
+
+  async: 140
+  poll: 5
+
+
+# =====================================================
+# Validate Installed Packages Collection
+# =====================================================
+
+- name: Set installed packages validation status
+  ansible.builtin.set_fact:
+    installed_packages_validation_status: >-
+      {{
+        not (installed_packages_check is unreachable)
+        and not (installed_packages_check is failed)
+        and
+        (installed_packages_check.rc | default(1) | int == 0)
+        and
+        (
+          installed_packages_check.stdout_lines
+          | default([])
+          | length > 0
+        )
+      }}
+
+
+# =====================================================
+# Store Installed Packages
+# =====================================================
+
+- name: Store installed packages information
+  ansible.builtin.set_fact:
+    installed_packages: >-
+      {{
+        installed_packages_check.stdout_lines
+        | default([])
+        | sort
+        | list
+      }}
+
+  when: installed_packages_validation_status | bool
+
+
+# =====================================================
+# Display Installed Packages Summary
+# =====================================================
+
+- name: Display installed packages summary
+  ansible.builtin.debug:
+    msg:
+      - "Server: {{ inventory_hostname }}"
+      - "Total Installed Packages: {{ installed_packages | length }}"
+      - >-
+        Status: {{
+          'Success'
+          if installed_packages_validation_status | bool
+          else 'Failed'
+        }}
+
+
+# =====================================================
+# Update Database - Installed Packages Check
+# =====================================================
+
+- name: Update installed packages status in database
+  ansible.builtin.include_tasks:
+    file: "{{ playbook_dir }}/tasks/handle_precheck_failure.yml"
+
+  vars:
+    validation_checkpoint: "Installed Packages Check"
+    validation_checkpoint_detail: ""
+
+    validation_status: >-
+      {{
+        'Success'
+        if installed_packages_validation_status | bool
+        else 'Failed'
+      }}
+
+    validation_message: >-
+      {{
+        'Total installed packages: '
+        ~ (installed_packages | length | string)
+        if installed_packages_validation_status | bool
+        else
+        'ERROR - Unable to collect installed packages | '
+        ~ (
+          installed_packages_check.stderr
+          | default(
+              installed_packages_check.msg
+              | default('Unknown error'),
+              true
+            )
+        )
+      }}
+
+    validation_stop_on_failure: false
+
+
+# =====================================================
+# Set Overall Package Manager Validation Status
+# =====================================================
+
+- name: Set overall package manager validation status
+  ansible.builtin.set_fact:
+    package_manager_overall_status: >-
+      {{
+        'Unhealthy'
+        if not (
+          (package_manager_validation_status | bool)
+          and
+          (package_manager_lock_status | bool)
+          and
+          (rpm_database_validation_status | bool)
+        )
+        else
+        'Warning'
+        if not (installed_packages_validation_status | bool)
+        else
+        'Healthy'
+      }}
+
+
+# =====================================================
+# Display Overall Package Manager Validation Summary
+# =====================================================
+
+- name: Display overall package manager validation summary
+  ansible.builtin.debug:
+    msg:
+      - "Server: {{ inventory_hostname }}"
+      - "OS Family: {{ detected_os_family }}"
+      - "Package Manager: {{ detected_package_manager }}"
+      - >-
+        Package Manager Check: {{
+          'Success'
+          if package_manager_validation_status | bool
+          else 'Failed'
+        }}
+      - >-
+        Package Manager Lock Check: {{
+          'Success'
+          if package_manager_lock_status | bool
+          else 'Failed'
+        }}
+      - >-
+        RPM Database Check: {{
+          'Success'
+          if rpm_database_validation_status | bool
+          else 'Failed'
+        }}
+      - >-
+        Installed Packages Check: {{
+          'Success'
+          if installed_packages_validation_status | bool
+          else 'Failed'
+        }}
+      - "Total Installed Packages: {{ installed_packages | length }}"
+      - "Overall Status: {{ package_manager_overall_status }}"
+
+
+# =====================================================
+# Package Manager Validation Completed
+# =====================================================
+
+- name: Display package manager validation completion
+  ansible.builtin.debug:
+    msg:
+      - "Server: {{ inventory_hostname }}"
+      - "Package Manager Validation: {{ package_manager_overall_status }}"
+      - "Proceeding to next precheck validation"

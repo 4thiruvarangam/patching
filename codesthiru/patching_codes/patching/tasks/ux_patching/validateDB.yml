@@ -1,0 +1,24 @@
+SELECT DISTINCT
+    dsp.SERVER_NAME AS HOSTNAME
+FROM ANSIBLE_DEV.DMZ_SERVERS_PATCHING dsp
+WHERE dsp.PRECHECK_STATUS = 'Failed'
+AND dsp.CHECKPOINT_DETAIL IN (
+    'Filesystem Discovery',
+    'Hung Filesystem Detection',
+    'Kernel Version Check',
+    'Package Manager Check',
+    'Package Manager Lock Check',
+    'RPM Database Check',
+    'Time Synchronization Check',
+    'Expected Registration Endpoint Connectivity',
+    'Registration Configuration Check',
+    'Registration Server Check',
+    'Registration Connectivity Check',
+    'Network Check',
+    'OS Name',
+    'OS Version',
+    'Process Check',
+    'Server Space Check /',
+    'Server Space Check /boot/efi'
+)
+ORDER BY dsp.SERVER_NAME;

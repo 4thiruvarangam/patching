@@ -1,0 +1,100 @@
+---
+- name: Check user data against database
+  hosts: localhost
+  gather_facts: false
+
+  vars:
+    user_reference:
+      - Username: test1
+        Uid: 1002
+        Gid: 1003
+        Home: /home/test1
+
+      - Username: test2
+        Uid: 1003
+        Gid: 1004
+        Home: /home/test2
+
+      - Username: test3
+        Uid: 1004
+        Gid: 1005
+        Home: /home/test3
+
+  tasks:
+
+      - name: read the global data 
+        slurp:
+          src: global
+        register: globaldata
+
+      - name: Get the server names from file
+        set_fact:
+          servers_from_global: >-
+            {{
+              (globaldata.content | b64decode).splitlines()
+              | reject('match', '^\[')
+              | reject('equalto', '')
+              | map('regex_replace', '\s.*$', '')
+              | map('regex_replace', '\..*$', '')
+              | list
+            }}
+
+      - name: Query hostname that is not matching the inventory 
+        community.mysql.mysql_query:
+          login_host: "localhost"
+          login_db: "userdata"
+          login_user: "root"
+          login_password: "RootPass123!"
+          query: >-
+            SELECT Hostname
+            FROM users;                    
+        register: missing_host_result
+
+      - name: Build database hostname list
+        set_fact:
+          db_hostnames: >-
+            {{
+              missing_host_result.query_result[0]
+              | map(attribute='Hostname')
+              | list
+            }}
+
+      - name: Print servers missing from database
+        debug:
+          msg: "Server missing from database: {{ item }}"
+        loop: "{{ servers_from_global }}"
+        when: item not in db_hostnames
+
+
+
+    # - name: Query hostname when user data does not match
+    #   community.mysql.mysql_query:
+    #     login_host: "localhost"
+    #     login_db: "userdata"
+    #     login_user: "root"
+    #     login_password: "RootPass123!"
+    #     query: >-
+    #       SELECT Hostname
+    #       FROM users
+    #       WHERE Username = '{{ item.Username }}'
+    #       AND (
+    #         Uid <> {{ item.Uid }}
+    #         OR Gid <> {{ item.Gid }}
+    #         OR Home <> '{{ item.Home }}'
+    #       );
+    #   loop: "{{ user_reference }}"
+    #   loop_control:
+    #     label: "{{ item.Username }}"
+    #   register: mismatch_result
+
+    # - name: Print mismatch results
+    #   ansible.builtin.debug:
+    #     msg:
+    #       - "User: {{ item.item.Username }}"
+    #       - "Expected UID: {{ item.item.Uid }}"
+    #       - "Expected GID: {{ item.item.Gid }}"
+    #       - "Expected Home: {{ item.item.Home }}"
+    #       - "Mismatch Hostname: {{ item.query_result[0][0].Hostname if item.rowcount[0] | int > 0 else 'NO MISMATCH' }}"
+    #   loop: "{{ mismatch_result.results }}"
+    #   loop_control:
+    #     label: "{{ item.item.Username }}"

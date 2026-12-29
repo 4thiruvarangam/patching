@@ -1,0 +1,907 @@
+---
+# =====================================================
+# Initialize Registration Validation Parameters
+# =====================================================
+
+- name: Initialize registration validation parameters
+  ansible.builtin.set_fact:
+    registration_required: true
+
+    # Replace the example SUSE Manager hostname before running on SUSE.
+    expected_rhel_registration_servers:
+      - rhui.googlecloud.com
+
+    expected_suse_registration_servers:
+      - susemanager.example.com
+
+    rhel_registration_ports:
+      - 443
+
+    suse_registration_ports:
+      - 4505
+      - 4506
+
+    salt_call_command: salt-call
+
+    registration_identity_status: false
+    registration_configuration_status: false
+    registration_server_status: false
+    registration_connectivity_status: false
+
+    registration_validation_status: "Pending"
+
+    configured_registration_servers: []
+    registration_dns_results: []
+    registration_tcp_results: []
+
+
+# =====================================================
+# Display Registration Validation Configuration
+# =====================================================
+
+- name: Display registration validation configuration
+  ansible.builtin.debug:
+    msg:
+      - "Server: {{ inventory_hostname }}"
+      - "OS Family: {{ detected_os_family }}"
+      - "Registration Required: {{ registration_required }}"
+
+
+# =====================================================
+# Perform Registration Validation
+# =====================================================
+
+- name: Perform registration validation
+  when: registration_required | bool
+
+  block:
+
+    - name: Select expected endpoints for this managed host
+      ansible.builtin.set_fact:
+        expected_registration_servers: >-
+          {{ (expected_rhel_registration_servers if detected_os_family == 'RedHat'
+              else expected_suse_registration_servers) | map('lower') | unique | list }}
+        registration_ports: >-
+          {{ (rhel_registration_ports if detected_os_family == 'RedHat'
+              else suse_registration_ports) | map('int') | unique | list }}
+        use_google_rhui: >-
+          {{ detected_os_family == 'RedHat' and 'rhui.googlecloud.com' in expected_rhel_registration_servers }}
+
+    - name: Require a supported OS and configured endpoints
+      ansible.builtin.assert:
+        that:
+          - detected_os_family in ['RedHat', 'Suse']
+          - expected_registration_servers | length > 0
+          - registration_ports | length > 0
+
+    # =================================================
+    # Registration Server DNS Resolution
+    # =================================================
+
+    - name: Check registration server DNS resolution
+      ansible.builtin.command:
+        argv:
+          - timeout
+          - --kill-after=5s
+          - 15s
+          - getent
+          - ahosts
+          - "{{ item }}"
+
+      environment:
+        LC_ALL: C
+
+      loop: "{{ expected_registration_servers }}"
+
+      loop_control:
+        label: "{{ item }}"
+
+      register: registration_dns_check
+
+      changed_when: false
+      failed_when: false
+      ignore_errors: true
+      ignore_unreachable: true
+
+
+    - name: Collect registration DNS validation results
+      ansible.builtin.set_fact:
+        registration_dns_results: >-
+          {{
+            registration_dns_results
+            +
+            [
+              {
+                'server': item.item,
+                'status': (
+                  'Success'
+                  if (
+                    not (item is unreachable)
+                    and not (item is failed)
+                    and not (item is skipped)
+                    and (item.rc | default(1) | int == 0)
+                    and (item.stdout_lines | default([]) | length > 0)
+                  )
+                  else 'Failed'
+                ),
+                'details': (
+                  item.stderr
+                  | default(item.msg | default(''), true)
+                )
+              }
+            ]
+          }}
+
+      loop: "{{ registration_dns_check.results | default([]) }}"
+
+      loop_control:
+        label: "{{ item.item }}"
+
+
+    - name: Update registration DNS validation in database
+      ansible.builtin.include_tasks:
+        file: "{{ playbook_dir }}/tasks/handle_precheck_failure.yml"
+
+      vars:
+        validation_checkpoint: "Registration DNS Check {{ dns_result.server }}"
+
+        validation_checkpoint_detail: ""
+
+        validation_status: "{{ dns_result.status }}"
+
+        validation_message: >-
+          {{
+            dns_result.server ~ ' DNS resolution successful'
+            if dns_result.status == 'Success'
+            else
+            'ERROR - DNS resolution failed for '
+            ~ dns_result.server
+            ~ ' | '
+            ~ dns_result.details
+          }}
+
+        validation_stop_on_failure: false
+
+      loop: "{{ registration_dns_results }}"
+
+      loop_control:
+        loop_var: dns_result
+        label: "{{ dns_result.server }}"
+
+
+    # =================================================
+    # Registration Server TCP Connectivity
+    # =================================================
+
+    - name: Check registration server TCP connectivity
+      ansible.builtin.wait_for:
+        host: "{{ item.0 }}"
+        port: "{{ item.1 | int }}"
+        state: started
+        connect_timeout: 5
+        timeout: 15
+
+      loop: >-
+        {{
+          expected_registration_servers
+          | product(registration_ports)
+          | list
+        }}
+
+      loop_control:
+        label: "{{ item.0 }}:{{ item.1 }}"
+
+      register: registration_tcp_check
+
+      changed_when: false
+      ignore_errors: true
+      ignore_unreachable: true
+
+
+    - name: Collect registration TCP validation results
+      ansible.builtin.set_fact:
+        registration_tcp_results: >-
+          {{
+            registration_tcp_results
+            +
+            [
+              {
+                'server': item.item.0,
+                'port': item.item.1,
+                'status': (
+                  'Success'
+                  if (
+                    not (item is unreachable)
+                    and not (item is failed)
+                    and not (item is skipped)
+                  )
+                  else 'Failed'
+                ),
+                'details': (
+                  item.msg | default('')
+                )
+              }
+            ]
+          }}
+
+      loop: "{{ registration_tcp_check.results | default([]) }}"
+
+      loop_control:
+        label: "{{ item.item.0 }}:{{ item.item.1 }}"
+
+
+    - name: Update registration TCP validation in database
+      ansible.builtin.include_tasks:
+        file: "{{ playbook_dir }}/tasks/handle_precheck_failure.yml"
+
+      vars:
+        validation_checkpoint: "Registration TCP Check {{ tcp_result.server }}:{{ tcp_result.port }}"
+
+        validation_checkpoint_detail: ""
+        validation_status: "{{ tcp_result.status }}"
+
+        validation_message: >-
+          {{
+            tcp_result.server
+            ~ ':'
+            ~ (tcp_result.port | string)
+            ~ ' TCP connection successful'
+            if tcp_result.status == 'Success'
+            else
+            'ERROR - TCP connection failed | '
+            ~ tcp_result.server
+            ~ ':'
+            ~ (tcp_result.port | string)
+            ~ ' | '
+            ~ tcp_result.details
+          }}
+
+        validation_stop_on_failure: false
+
+      loop: "{{ registration_tcp_results }}"
+
+      loop_control:
+        loop_var: tcp_result
+        label: "{{ tcp_result.server }}:{{ tcp_result.port }}"
+
+
+    # =================================================
+    # Identify Failed DNS and TCP Checks
+    # =================================================
+
+    - name: Identify failed registration connectivity checks
+      ansible.builtin.set_fact:
+        failed_registration_dns_checks: >-
+          {{
+            registration_dns_results
+            | selectattr('status', 'equalto', 'Failed')
+            | list
+          }}
+
+        failed_registration_tcp_checks: >-
+          {{
+            registration_tcp_results
+            | selectattr('status', 'equalto', 'Failed')
+            | list
+          }}
+
+
+    # =================================================
+    # Set Registration Connectivity Status
+    # =================================================
+
+    - name: Set registration connectivity validation status
+      ansible.builtin.set_fact:
+        registration_connectivity_status: >-
+          {{
+            (expected_registration_servers | length > 0)
+            and
+            (registration_ports | length > 0)
+            and
+            (
+              registration_dns_results | length
+              == expected_registration_servers | length
+            )
+            and
+            (
+              registration_tcp_results | length
+              ==
+              (
+                (expected_registration_servers | length)
+                *
+                (registration_ports | length)
+              )
+            )
+            and
+            (failed_registration_dns_checks | length == 0)
+            and
+            (failed_registration_tcp_checks | length == 0)
+          }}
+
+
+    - name: Record expected endpoint connectivity before checking local registration
+      ansible.builtin.include_tasks:
+        file: "{{ playbook_dir }}/tasks/handle_precheck_failure.yml"
+      vars:
+        validation_checkpoint: "Expected Registration Endpoint Connectivity"
+        validation_checkpoint_detail: ""
+        validation_status: "{{ 'Success' if registration_connectivity_status | bool else 'Failed' }}"
+        validation_message: >-
+          Expected servers {{ expected_registration_servers | join(', ') }}
+          | TCP ports {{ registration_ports | join(', ') }}
+          | DNS failures {{ failed_registration_dns_checks | length }}
+          | TCP failures {{ failed_registration_tcp_checks | length }}
+          | Completed TCP checks {{ registration_tcp_results | length }}
+          of {{ (expected_registration_servers | length) * (registration_ports | length) }}
+        validation_stop_on_failure: false
+
+    - name: Validate Google RHUI repository configuration on RHEL
+      when: use_google_rhui | bool
+      block:
+        - name: Read RHUI configuration from the managed host
+          ansible.builtin.slurp:
+            src: /etc/yum.repos.d/rh-cloud.repo
+          register: rhui_file
+          failed_when: false
+          no_log: true
+
+        - name: Extract HTTPS repository hostnames
+          ansible.builtin.set_fact:
+            configured_registration_servers: >-
+              {{ rhui_file.content | default('') | b64decode
+                 | regex_findall('(?im)^[ \t]*(?:mirrorlist|baseurl|metalink)[ \t]*=[ \t]*https://([a-z0-9.-]+)(?::443)?/')
+                 | map('lower') | unique | list }}
+
+        - name: Record RHUI configuration status
+          ansible.builtin.set_fact:
+            registration_configuration_status: "{{ configured_registration_servers | length > 0 }}"
+
+        - name: Save RHUI configuration result in Oracle
+          ansible.builtin.include_tasks:
+            file: "{{ playbook_dir }}/tasks/handle_precheck_failure.yml"
+          vars:
+            validation_checkpoint: "Registration Configuration Check"
+            validation_checkpoint_detail: ""
+            validation_status: "{{ 'Success' if registration_configuration_status | bool else 'Failed' }}"
+            validation_message: >-
+              {{ 'RHUI servers ' ~ (configured_registration_servers | join(', '))
+                 if registration_configuration_status | bool else 'Missing or invalid RHUI configuration in rh-cloud.repo' }}
+            validation_stop_on_failure: true
+
+    # =================================================
+    # RHEL Registration Identity
+    # =================================================
+
+    - name: Perform RHEL registration identity validation
+      when: detected_os_family == 'RedHat' and not (use_google_rhui | bool)
+
+      block:
+
+        - name: Check RHEL subscription registration identity
+          ansible.builtin.command:
+            argv:
+              - timeout
+              - --kill-after=5s
+              - 30s
+              - subscription-manager
+              - identity
+
+          environment:
+            LC_ALL: C
+
+          register: rhel_identity_check
+          changed_when: false
+          failed_when: false
+          ignore_errors: true
+          ignore_unreachable: true
+
+          async: 45
+          poll: 5
+
+
+        - name: Set RHEL registration identity status
+          ansible.builtin.set_fact:
+            registration_identity_status: >-
+              {{
+                not (rhel_identity_check is unreachable)
+                and not (rhel_identity_check is failed)
+                and
+                (rhel_identity_check.rc | default(1) | int == 0)
+              }}
+
+
+        - name: Display RHEL registration identity
+          ansible.builtin.debug:
+            msg:
+              - "Server: {{ inventory_hostname }}"
+              - "Registration Identity: {{ rhel_identity_check.stdout_lines | default([]) }}"
+              - "Status: {{ registration_identity_status }}"
+
+
+        - name: Update RHEL registration identity in database
+          ansible.builtin.include_tasks:
+            file: "{{ playbook_dir }}/tasks/handle_precheck_failure.yml"
+
+          vars:
+            validation_checkpoint: "Registration Identity Check"
+            validation_checkpoint_detail: "RHEL"
+
+            validation_status: >-
+              {{
+                'Success'
+                if registration_identity_status | bool
+                else 'Failed'
+              }}
+
+            validation_message: >-
+              {{
+                'RHEL server registration identity is valid'
+                if registration_identity_status | bool
+                else
+                'ERROR - RHEL registration identity validation failed | '
+                ~ (
+                  rhel_identity_check.stderr
+                  | default(
+                      rhel_identity_check.msg
+                      | default('Unknown error'),
+                      true
+                    )
+                )
+              }}
+
+            validation_stop_on_failure: true
+
+
+    # =================================================
+    # RHEL Registration Configuration
+    # =================================================
+
+    - name: Perform RHEL registration configuration validation
+      when: detected_os_family == 'RedHat' and not (use_google_rhui | bool)
+
+      block:
+
+        - name: Read RHEL subscription manager configuration
+          ansible.builtin.slurp:
+            src: /etc/rhsm/rhsm.conf
+
+          register: rhsm_configuration
+          changed_when: false
+          failed_when: false
+          ignore_errors: true
+          ignore_unreachable: true
+          no_log: true
+
+
+        - name: Extract RHSM server configuration section
+          ansible.builtin.set_fact:
+            rhsm_server_section: >-
+              {{
+                (
+                  rhsm_configuration.content
+                  | default('')
+                  | b64decode
+                )
+                | regex_findall(
+                    '(?ms)^[ \t]*\[server\][ \t]*\r?\n(.*?)(?=^[ \t]*\[|\Z)'
+                  )
+                | first
+                | default('')
+              }}
+          no_log: true
+
+
+        - name: Extract configured RHEL registration server
+          ansible.builtin.set_fact:
+            configured_registration_servers: >-
+              {{
+                rhsm_server_section
+                | regex_findall(
+                    '(?m)^[ \t]*hostname[ \t]*=[ \t]*([^ \t\r\n#;]+)'
+                  )
+                | map('trim')
+                | map('lower')
+                | unique
+                | list
+              }}
+
+            configured_rhsm_ports: >-
+              {{
+                rhsm_server_section
+                | regex_findall(
+                    '(?m)^[ \t]*port[ \t]*=[ \t]*([0-9]+)'
+                  )
+                | map('int')
+                | list
+                | default(rhel_registration_ports, true)
+              }}
+
+            expected_registration_servers: >-
+              {{
+                expected_rhel_registration_servers
+                | map('lower')
+                | list
+              }}
+
+
+        - name: Set RHEL registration configuration status
+          ansible.builtin.set_fact:
+            registration_configuration_status: >-
+              {{
+                not (rhsm_configuration is unreachable)
+                and not (rhsm_configuration is failed)
+                and (rhsm_configuration.content is defined)
+                and (configured_rhsm_ports | difference(registration_ports) | length == 0)
+                and (configured_registration_servers | length > 0)
+              }}
+
+
+        - name: Update RHEL registration configuration in database
+          ansible.builtin.include_tasks:
+            file: "{{ playbook_dir }}/tasks/handle_precheck_failure.yml"
+
+          vars:
+            validation_checkpoint: "Registration Configuration Check"
+            validation_checkpoint_detail: "RHSM Configuration"
+
+            validation_status: >-
+              {{
+                'Success'
+                if registration_configuration_status | bool
+                else 'Failed'
+              }}
+
+            validation_message: >-
+              {{
+                'Configured Satellite Server: '
+                ~ (configured_registration_servers | join(', '))
+                if registration_configuration_status | bool
+                else
+                'ERROR - Missing or unexpected RHSM server or port in /etc/rhsm/rhsm.conf'
+              }}
+
+            validation_stop_on_failure: true
+
+
+    # =================================================
+    # SUSE Manager Configuration
+    # =================================================
+
+    - name: Perform SUSE Manager registration configuration validation
+      when: detected_os_family == 'Suse'
+
+      block:
+
+        - name: Collect configured SUSE Manager master
+          ansible.builtin.command:
+            argv:
+              - timeout
+              - --kill-after=5s
+              - 30s
+              - "{{ salt_call_command }}"
+              - --local
+              - --out=json
+              - --log-level=quiet
+              - config.get
+              - master
+
+          environment:
+            LC_ALL: C
+
+          register: salt_configuration_check
+          changed_when: false
+          failed_when: false
+          ignore_errors: true
+          ignore_unreachable: true
+
+          async: 45
+          poll: 5
+
+
+        - name: Initialize Salt configuration parsing status
+          ansible.builtin.set_fact:
+            salt_configuration_parsed: false
+            salt_master_value: ""
+
+
+        - name: Parse Salt master configuration
+          when:
+            - not (salt_configuration_check is unreachable)
+            - not (salt_configuration_check is failed)
+            - salt_configuration_check.rc | default(1) | int == 0
+
+          block:
+
+            - name: Extract Salt master from JSON output
+              ansible.builtin.set_fact:
+                salt_master_value: >-
+                  {{
+                    (
+                      salt_configuration_check.stdout
+                      | from_json
+                    ).get('local', '')
+                  }}
+
+            - name: Set Salt configuration parsing status
+              ansible.builtin.set_fact:
+                salt_configuration_parsed: true
+
+          rescue:
+
+            - name: Handle invalid Salt configuration output
+              ansible.builtin.set_fact:
+                salt_configuration_parsed: false
+                salt_master_value: ""
+
+
+        - name: Set configured SUSE Manager servers
+          ansible.builtin.set_fact:
+            configured_registration_servers: >-
+              {{
+                (
+                  [salt_master_value]
+                  if salt_master_value is string
+                  else salt_master_value
+                  if salt_master_value is sequence
+                  and salt_master_value is not mapping
+                  else []
+                )
+                | map('string')
+                | map('trim')
+                | map('lower')
+                | reject('equalto', '')
+                | unique
+                | list
+              }}
+
+            registration_ports: "{{ suse_registration_ports }}"
+
+            expected_registration_servers: >-
+              {{
+                expected_suse_registration_servers
+                | map('lower')
+                | list
+              }}
+
+
+        - name: Set SUSE registration configuration status
+          ansible.builtin.set_fact:
+            registration_configuration_status: >-
+              {{
+                not (salt_configuration_check is unreachable)
+                and not (salt_configuration_check is failed)
+                and
+                (salt_configuration_check.rc | default(1) | int == 0)
+                and (salt_configuration_parsed | bool)
+                and (configured_registration_servers | length > 0)
+              }}
+
+
+        - name: Update SUSE registration configuration in database
+          ansible.builtin.include_tasks:
+            file: "{{ playbook_dir }}/tasks/handle_precheck_failure.yml"
+
+          vars:
+            validation_checkpoint: "Registration Configuration Check"
+            validation_checkpoint_detail: "Salt Configuration"
+
+            validation_status: >-
+              {{
+                'Success'
+                if registration_configuration_status | bool
+                else 'Failed'
+              }}
+
+            validation_message: >-
+              {{
+                'Configured SUSE Manager: '
+                ~ (configured_registration_servers | join(', '))
+                if registration_configuration_status | bool
+                else
+                'ERROR - Unable to identify configured SUSE Manager | '
+                ~ (
+                  salt_configuration_check.stderr
+                  | default(
+                      salt_configuration_check.msg
+                      | default('Invalid or unavailable Salt configuration'),
+                      true
+                    )
+                )
+              }}
+
+            validation_stop_on_failure: true
+
+
+    # =================================================
+    # Expected Registration Server
+    # =================================================
+
+    - name: Identify unauthorized registration servers
+      ansible.builtin.set_fact:
+        unauthorized_registration_servers: >-
+          {{
+            configured_registration_servers
+            | difference(expected_registration_servers)
+            | list
+          }}
+
+
+    - name: Set registration server validation status
+      ansible.builtin.set_fact:
+        registration_server_status: >-
+          {{
+            (configured_registration_servers | length > 0)
+            and
+            (expected_registration_servers | length > 0)
+            and
+            (unauthorized_registration_servers | length == 0)
+          }}
+
+
+    - name: Display registration server validation results
+      ansible.builtin.debug:
+        msg:
+          - "Server: {{ inventory_hostname }}"
+          - "Configured Registration Servers: {{ configured_registration_servers }}"
+          - "Expected Registration Servers: {{ expected_registration_servers }}"
+          - "Unauthorized Registration Servers: {{ unauthorized_registration_servers }}"
+          - "Registration Ports: {{ registration_ports }}"
+          - "Status: {{ registration_server_status }}"
+
+
+    - name: Update registration server validation in database
+      ansible.builtin.include_tasks:
+        file: "{{ playbook_dir }}/tasks/handle_precheck_failure.yml"
+
+      vars:
+        validation_checkpoint: "Registration Server Check"
+        validation_checkpoint_detail: ""
+
+        validation_status: >-
+          {{
+            'Success'
+            if registration_server_status | bool
+            else 'Failed'
+          }}
+
+        validation_message: >-
+          {{
+            'Configured Registration Server: '
+            ~ (configured_registration_servers | join(', '))
+            ~ ' | Expected Registration Server: '
+            ~ (expected_registration_servers | join(', '))
+            if registration_server_status | bool
+            else
+            'ERROR - Registration server mismatch'
+            ~ ' | Configured: '
+            ~ (configured_registration_servers | join(', '))
+            ~ ' | Expected: '
+            ~ (expected_registration_servers | join(', '))
+          }}
+
+        validation_stop_on_failure: true
+
+
+    # =================================================
+    # Set Overall Registration Validation Status
+    # =================================================
+
+    - name: Set overall registration validation status
+      ansible.builtin.set_fact:
+        registration_validation_status: >-
+          {{
+            'Healthy'
+            if (
+              (
+                detected_os_family != 'RedHat' or (use_google_rhui | bool)
+                or (registration_identity_status | bool)
+              )
+              and
+              (registration_configuration_status | bool)
+              and
+              (registration_server_status | bool)
+              and
+              (registration_connectivity_status | bool)
+            )
+            else 'Unhealthy'
+          }}
+
+
+    # =================================================
+    # Update Database - Overall Registration Check
+    # =================================================
+
+    - name: Update overall registration validation in database
+      ansible.builtin.include_tasks:
+        file: "{{ playbook_dir }}/tasks/handle_precheck_failure.yml"
+
+      vars:
+        validation_checkpoint: "Registration Connectivity Check"
+        validation_checkpoint_detail: ""
+
+        validation_status: >-
+          {{
+            'Success'
+            if registration_validation_status == 'Healthy'
+            else 'Failed'
+          }}
+
+        validation_message: >-
+          {{
+            'Registration validation successful'
+            ~ ' | Servers: '
+            ~ (configured_registration_servers | join(', '))
+            if registration_validation_status == 'Healthy'
+            else
+            'ERROR - Registration connectivity validation failed'
+            ~ ' | Failed DNS Checks: '
+            ~ (failed_registration_dns_checks | length | string)
+            ~ ' | Failed TCP Checks: '
+            ~ (failed_registration_tcp_checks | length | string)
+          }}
+
+        validation_stop_on_failure: false
+
+
+    # =================================================
+    # Display Overall Registration Validation Summary
+    # =================================================
+
+    - name: Display overall registration validation summary
+      ansible.builtin.debug:
+        msg:
+          - "Server: {{ inventory_hostname }}"
+          - "OS Family: {{ detected_os_family }}"
+          - "Configured Servers: {{ configured_registration_servers }}"
+          - "Expected Servers: {{ expected_registration_servers }}"
+          - "Registration Ports: {{ registration_ports }}"
+          - "DNS Checks: {{ registration_dns_results | length }}"
+          - "TCP Checks: {{ registration_tcp_results | length }}"
+          - "Failed DNS Checks: {{ failed_registration_dns_checks | length }}"
+          - "Failed TCP Checks: {{ failed_registration_tcp_checks | length }}"
+          - "Registration Validation: {{ registration_validation_status }}"
+
+
+    # =================================================
+    # Stop Host if Registration Validation Failed
+    # =================================================
+
+    - name: Stop server execution on registration validation failure
+      ansible.builtin.meta: end_host
+
+      when: registration_validation_status == 'Unhealthy'
+
+
+    # =================================================
+    # Registration Validation Completed Successfully
+    # =================================================
+
+    - name: Display successful registration validation
+      ansible.builtin.debug:
+        msg:
+          - "Server: {{ inventory_hostname }}"
+          - "Registration Configuration: SUCCESS"
+          - "Registration Server: SUCCESS"
+          - "Registration Connectivity: SUCCESS"
+          - "Registration Validation: SUCCESS"
+          - "Proceeding to next precheck validation"
+
+      when: registration_validation_status == 'Healthy'
+
+
+# =====================================================
+# Skip Registration Validation When Not Required
+# =====================================================
+
+- name: Set registration validation skipped status
+  ansible.builtin.set_fact:
+    registration_validation_status: "Skipped"
+
+  when: not (registration_required | bool)
+
+
+- name: Display skipped registration validation
+  ansible.builtin.debug:
+    msg: "Registration validation skipped for {{ inventory_hostname }}"
+
+  when: not (registration_required | bool)

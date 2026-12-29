@@ -1,0 +1,662 @@
+---
+# =====================================================
+# Initialize Filesystem Validation Parameters
+# =====================================================
+
+- name: Initialize filesystem validation parameters
+  ansible.builtin.set_fact:
+    wanted_filesystems: []
+
+    unwanted_filesystems:
+      - /run/user/1000
+
+    filesystem_usage_threshold: 50
+    filesystem_responsiveness_results: []
+    filesystem_validation_results: []
+
+
+# =====================================================
+# Discover All Mounted Filesystems
+# =====================================================
+
+- name: Discover all mounted filesystems
+  ansible.builtin.command:
+    argv:
+      - timeout
+      - "--kill-after=5s"
+      - 30s
+      - df
+      - "-P"
+
+  environment:
+    LC_ALL: C
+
+  register: discovered_mounts
+  changed_when: false
+  failed_when: false
+  ignore_errors: true
+  ignore_unreachable: true
+  timeout: 45
+
+  # async: 45
+  # poll: 5
+
+
+# =====================================================
+# Set Filesystem Discovery Status
+# =====================================================
+
+- name: Set filesystem discovery status
+  ansible.builtin.set_fact:
+    filesystem_discovery_status: >-
+      {{
+        not (discovered_mounts is unreachable)
+        and not (discovered_mounts is failed)
+        and (discovered_mounts.rc | default(1) | int == 0)
+        and (
+          discovered_mounts.stdout_lines
+          | default([])
+          | length > 1
+        )
+      }}
+
+
+# =====================================================
+# Update Database - Filesystem Discovery Failure
+# =====================================================
+
+- name: Update database if mount discovery fails
+  ansible.builtin.include_tasks:
+    file: "{{ playbook_dir }}/tasks/handle_precheck_failure.yml"
+
+  vars:
+    validation_checkpoint: "Filesystem Discovery"
+    validation_checkpoint_detail: ""
+    validation_status: "Failed"
+
+    validation_message: >-
+      ERROR - Unable to discover mounted filesystems |
+      Return Code: {{ discovered_mounts.rc | default('Unavailable') }} |
+      Details: {{
+        discovered_mounts.stderr
+        | default(discovered_mounts.msg | default('Unknown error'), true)
+      }}
+
+    validation_stop_on_failure: false
+
+  when: not (filesystem_discovery_status | bool)
+
+
+# =====================================================
+# Populate Wanted Filesystems Dynamically
+# =====================================================
+
+- name: Populate wanted filesystems from discovered mounts
+  ansible.builtin.set_fact:
+    wanted_filesystems: >-
+      {{
+        ((discovered_mounts.stdout_lines | default([]))[1:] if filesystem_discovery_status | bool else [])
+        | map('regex_replace', '^(?:\S+\s+){5}', '')
+        | reject('equalto', '')
+        | unique
+        | sort
+        | list
+      }}
+
+
+# =====================================================
+# Identify Filesystems to Validate
+# =====================================================
+
+- name: Identify filesystems to validate
+  ansible.builtin.set_fact:
+    filesystems_to_check: >-
+      {{
+        wanted_filesystems
+        | difference(unwanted_filesystems)
+        | sort
+      }}
+
+
+# =====================================================
+# Display Filesystem Validation Configuration
+# =====================================================
+
+- name: Display filesystem validation configuration
+  ansible.builtin.debug:
+    msg:
+      - "Server: {{ inventory_hostname }}"
+      - "Total Discovered: {{ wanted_filesystems | length }}"
+      - "Wanted Filesystems: {{ wanted_filesystems }}"
+      - "Unwanted Filesystems: {{ unwanted_filesystems }}"
+      - "Filesystems to Check: {{ filesystems_to_check }}"
+      - "Total Filesystems to Check: {{ filesystems_to_check | length }}"
+      - "Usage Threshold: {{ filesystem_usage_threshold }}%"
+
+
+# =====================================================
+# Display Skipped Filesystems
+# =====================================================
+
+- name: Display skipped filesystems
+  ansible.builtin.debug:
+    msg: "SKIPPED - Filesystem {{ item }}"
+
+  loop: >-
+    {{
+      wanted_filesystems
+      | intersect(unwanted_filesystems)
+      | sort
+    }}
+
+
+# =====================================================
+# Update Database - Filesystem Discovery
+# =====================================================
+
+- name: Update filesystem discovery status in database
+  ansible.builtin.include_tasks:
+    file: "{{ playbook_dir }}/tasks/handle_precheck_failure.yml"
+
+  vars:
+    validation_checkpoint: "Filesystem Discovery"
+    validation_checkpoint_detail: ""
+
+    validation_status: >-
+      {{
+        'Success'
+        if filesystems_to_check | length > 0
+        else 'Failed'
+      }}
+
+    validation_message: >-
+      Discovered {{ wanted_filesystems | length }} mount points |
+      Selected {{ filesystems_to_check | length }} for validation
+
+    validation_stop_on_failure: false
+
+  when: filesystem_discovery_status | bool
+
+
+# =====================================================
+# Checkpoint 1 - Hung Filesystem Detection
+# =====================================================
+
+- name: Check wanted filesystems for responsiveness
+  ansible.builtin.command:
+    argv:
+      - timeout
+      - "--kill-after=5s"
+      - "30s"
+      - df
+      - "-P"
+      - "--"
+      - "{{ item }}"
+
+  environment:
+    LC_ALL: C
+
+  loop: "{{ filesystems_to_check }}"
+
+  loop_control:
+    label: "{{ item }}"
+
+  register: df_health_check
+
+  changed_when: false
+  failed_when: false
+  ignore_errors: true
+  ignore_unreachable: true
+  timeout: 45
+
+  # async: 45
+  # poll: 5
+
+
+- name: Debug filesystem responsiveness results
+  ansible.builtin.debug:
+    msg:
+      - "Filesystem: {{ item.item }}"
+      - "Return Code: {{ item.rc | default('Missing') }}"
+      - "Failed: {{ item.failed | default(false) }}"
+      - "Unreachable: {{ item.unreachable | default(false) }}"
+      - "STDOUT: {{ item.stdout | default('') }}"
+      - "STDERR: {{ item.stderr | default('') }}"
+      - "Message: {{ item.msg | default('') }}"
+  loop: "{{ df_health_check.results | default([]) }}"
+  loop_control:
+    label: "{{ item.item }}"
+
+# =====================================================
+# Collect Individual Filesystem Responsiveness Results
+# =====================================================
+
+- name: Collect filesystem responsiveness results
+  ansible.builtin.set_fact:
+    filesystem_responsiveness_results: >-
+      {{
+        filesystem_responsiveness_results
+        +
+        [
+          {
+            'filesystem': item.item,
+            'return_code': item.rc | default(1),
+            'status': (
+              'Healthy'
+              if (
+                not (item is unreachable)
+                and not (item is failed)
+                and (item.rc | default(1) | int == 0)
+              )
+              else 'Unhealthy'
+            ),
+            'details': (
+              item.stderr
+              | default(item.msg | default(''), true)
+            )
+          }
+        ]
+      }}
+
+  loop: "{{ df_health_check.results | default([]) }}"
+
+  loop_control:
+    label: "{{ item.item }}"
+
+
+# =====================================================
+# Display Individual Filesystem Responsiveness Results
+# =====================================================
+
+- name: Display filesystem responsiveness results
+  ansible.builtin.debug:
+    msg:
+      - "Server: {{ inventory_hostname }}"
+      - "Filesystem: {{ item.filesystem }}"
+      - "Return Code: {{ item.return_code }}"
+      - "Status: {{ item.status }}"
+      - "Details: {{ item.details }}"
+
+  loop: "{{ filesystem_responsiveness_results }}"
+
+  loop_control:
+    label: "{{ item.filesystem }}"
+
+
+# =====================================================
+# Identify Unresponsive Filesystems
+# =====================================================
+
+- name: Identify unresponsive filesystems
+  ansible.builtin.set_fact:
+    unresponsive_filesystems: >-
+      {{
+        filesystem_responsiveness_results
+        | selectattr('status', 'equalto', 'Unhealthy')
+        | list
+      }}
+
+
+# =====================================================
+# Determine Overall Responsiveness Status
+# =====================================================
+
+- name: Set filesystem responsiveness status
+  ansible.builtin.set_fact:
+    filesystem_responsive: >-
+      {{
+        (filesystems_to_check | length > 0)
+        and
+        (
+          filesystem_responsiveness_results | length
+          == filesystems_to_check | length
+        )
+        and
+        (unresponsive_filesystems | length == 0)
+      }}
+
+
+# =====================================================
+# Update Database - Filesystem Responsiveness
+# =====================================================
+
+- name: Update filesystem responsiveness status in database
+  ansible.builtin.include_tasks:
+    file: "{{ playbook_dir }}/tasks/handle_precheck_failure.yml"
+
+  vars:
+    validation_checkpoint: "Hung Filesystem Detection"
+    validation_checkpoint_detail: ""
+
+    validation_status: >-
+      {{
+        'Success'
+        if filesystem_responsive | bool
+        else 'Failed'
+      }}
+
+    validation_message: >-
+      {{
+        'SUCCESS - All wanted filesystems are responsive: '
+        ~ (filesystems_to_check | join(', '))
+        if filesystem_responsive | bool
+        else
+        'ERROR - Filesystem responsiveness validation failed'
+        ~ ' | Unresponsive filesystems: '
+        ~ (
+          unresponsive_filesystems
+          | map(attribute='filesystem')
+          | join(', ')
+        )
+        ~ ' | Expected checks: '
+        ~ (filesystems_to_check | length | string)
+        ~ ' | Completed results: '
+        ~ (filesystem_responsiveness_results | length | string)
+      }}
+
+    validation_stop_on_failure: false
+
+
+# =====================================================
+# Display Overall Filesystem Responsiveness
+# =====================================================
+
+- name: Display filesystem responsiveness status
+  ansible.builtin.debug:
+    msg:
+      - "Server: {{ inventory_hostname }}"
+      - "Checkpoint: Hung Filesystem Detection"
+      - "Filesystems Checked: {{ filesystems_to_check }}"
+      - "Unresponsive Filesystems: {{ unresponsive_filesystems }}"
+      - >-
+        Status: {{
+          'Healthy'
+          if filesystem_responsive | bool
+          else 'Unhealthy'
+        }}
+
+
+# =====================================================
+# Checkpoint 2 - Server Space Check
+# =====================================================
+# Reuse the df output collected during Checkpoint 1.
+# =====================================================
+
+- name: Collect individual filesystem utilization results
+  ansible.builtin.set_fact:
+    filesystem_validation_results: >-
+      {{
+        filesystem_validation_results
+        +
+        [
+          {
+            'filesystem': item.item,
+            'device': filesystem_device,
+            'mount_point': actual_mount_point,
+            'usage_percentage': (
+              usage_percentage | int
+              if valid_mount_point | bool
+              else 'Unavailable'
+            ),
+            'threshold': filesystem_usage_threshold | int,
+            'status': (
+              'Healthy'
+              if (
+                (valid_mount_point | bool)
+                and
+                (
+                  usage_percentage | int
+                  <= filesystem_usage_threshold | int
+                )
+              )
+              else 'Unhealthy'
+            ),
+            'reason': (
+              'Filesystem unresponsive or command failed'
+              if (
+                (item is unreachable)
+                or (item is failed)
+                or (item.rc | default(1) | int != 0)
+              )
+              else
+              'Mount point missing or usage unavailable'
+              if not (valid_mount_point | bool)
+              else
+              'Filesystem utilization exceeds threshold'
+              if (
+                usage_percentage | int
+                > filesystem_usage_threshold | int
+              )
+              else
+              'Filesystem utilization within threshold'
+            )
+          }
+        ]
+      }}
+
+  vars:
+    filesystem_output: >-
+      {{
+        (
+          item.stdout_lines
+          | default([])
+          | last
+          | default('')
+        ).split(None, 5)
+      }}
+
+    filesystem_device: >-
+      {{
+        filesystem_output[0]
+        if filesystem_output | length == 6
+        else 'Unavailable'
+      }}
+
+    actual_mount_point: >-
+      {{
+        filesystem_output[5]
+        if filesystem_output | length == 6
+        else 'Unavailable'
+      }}
+
+    usage_percentage: >-
+      {{
+        filesystem_output[4] | replace('%', '') | int
+        if filesystem_output | length == 6
+        else 0
+      }}
+
+    valid_mount_point: >-
+      {{
+        (filesystem_output | length == 6)
+        and
+        (actual_mount_point == item.item)
+        and
+        (item.rc | default(1) | int == 0)
+        and
+        not (item is unreachable)
+        and
+        not (item is failed)
+        and
+        (filesystem_output[4] is match('^[0-9]+%$'))
+      }}
+
+  loop: "{{ df_health_check.results | default([]) }}"
+
+  loop_control:
+    label: "{{ item.item }}"
+
+
+# =====================================================
+# Display Individual Filesystem Utilization Results
+# =====================================================
+
+- name: Display filesystem utilization results
+  ansible.builtin.debug:
+    msg:
+      - "Server: {{ inventory_hostname }}"
+      - "Filesystem: {{ item.filesystem }}"
+      - "Device: {{ item.device }}"
+      - "Mount Point: {{ item.mount_point }}"
+      - >-
+        Usage: {{
+          (item.usage_percentage | string) ~ '%'
+          if item.usage_percentage != 'Unavailable'
+          else 'Unavailable'
+        }}
+      - "Threshold: {{ item.threshold }}%"
+      - "Status: {{ item.status }}"
+      - "Reason: {{ item.reason }}"
+
+  loop: "{{ filesystem_validation_results }}"
+
+  loop_control:
+    label: "{{ item.filesystem }}"
+
+
+# =====================================================
+# Update Database - Individual Filesystem Space Check
+# =====================================================
+
+- name: Update filesystem utilization status in database
+  ansible.builtin.include_tasks:
+    file: "{{ playbook_dir }}/tasks/handle_precheck_failure.yml"
+
+  vars:
+    # Each mount needs a stable Oracle MERGE key, independent of utilization.
+    validation_checkpoint: "Server Space Check {{ filesystem_result.filesystem }}"
+    validation_checkpoint_detail: ""
+
+    validation_status: >-
+      {{
+        'Success'
+        if filesystem_result.status == 'Healthy'
+        else 'Failed'
+      }}
+
+    validation_message: >-
+      {{
+        filesystem_result.filesystem
+        ~ ' '
+        ~ (filesystem_result.usage_percentage | string)
+        ~ '%'
+        if filesystem_result.usage_percentage != 'Unavailable'
+        else
+        filesystem_result.filesystem
+        ~ ' '
+        ~ filesystem_result.reason
+      }}
+
+    validation_stop_on_failure: false
+
+  loop: "{{ filesystem_validation_results }}"
+
+  loop_control:
+    loop_var: filesystem_result
+    label: "{{ filesystem_result.filesystem }}"
+
+
+# =====================================================
+# Identify Unhealthy Filesystems
+# =====================================================
+
+- name: Identify unhealthy filesystems
+  ansible.builtin.set_fact:
+    unhealthy_filesystems: >-
+      {{
+        filesystem_validation_results
+        | selectattr('status', 'equalto', 'Unhealthy')
+        | list
+      }}
+
+
+# =====================================================
+# Identify Healthy Filesystems
+# =====================================================
+
+- name: Identify healthy filesystems
+  ansible.builtin.set_fact:
+    healthy_filesystems: >-
+      {{
+        filesystem_validation_results
+        | selectattr('status', 'equalto', 'Healthy')
+        | list
+      }}
+
+
+# =====================================================
+# Set Overall Filesystem Validation Status
+# =====================================================
+
+- name: Set overall filesystem validation status
+  ansible.builtin.set_fact:
+    filesystem_validation_status: >-
+      {{
+        'Healthy'
+        if (
+          (filesystem_responsive | bool)
+          and
+          (filesystem_validation_results | length > 0)
+          and
+          (
+            filesystem_validation_results | length
+            == filesystems_to_check | length
+          )
+          and
+          (unhealthy_filesystems | length == 0)
+        )
+        else 'Unhealthy'
+      }}
+
+
+# =====================================================
+# Display Overall Filesystem Validation Summary
+# =====================================================
+
+- name: Display overall filesystem validation status
+  ansible.builtin.debug:
+    msg:
+      - "Server: {{ inventory_hostname }}"
+      - "Checkpoint: Server Space Check"
+      - "Usage Threshold: {{ filesystem_usage_threshold }}%"
+      - "Total Discovered: {{ wanted_filesystems | length }}"
+      - "Total Selected: {{ filesystems_to_check | length }}"
+      - "Total Checked: {{ filesystem_validation_results | length }}"
+      - "Healthy Filesystems: {{ healthy_filesystems | length }}"
+      - "Unhealthy Filesystems: {{ unhealthy_filesystems | length }}"
+      - "Filesystem Validation: {{ filesystem_validation_status }}"
+
+
+# =====================================================
+# Display Unhealthy Filesystems
+# =====================================================
+
+- name: Display unhealthy filesystems
+  ansible.builtin.debug:
+    msg:
+      - "Server: {{ inventory_hostname }}"
+      - "Filesystem: {{ item.filesystem }}"
+      - "Usage: {{ item.usage_percentage }}"
+      - "Reason: {{ item.reason }}"
+
+  loop: "{{ unhealthy_filesystems }}"
+
+  loop_control:
+    label: "{{ item.filesystem }}"
+
+
+# =====================================================
+# Filesystem Validation Completed Successfully
+# =====================================================
+
+- name: Display successful filesystem validation
+  ansible.builtin.debug:
+    msg:
+      - "Server: {{ inventory_hostname }}"
+      - "Filesystem Discovery: SUCCESS"
+      - "Hung Filesystem Detection: SUCCESS"
+      - "Server Space Check: SUCCESS"
+      - "Filesystem Validation: SUCCESS"
+      - "Proceeding to next precheck validation"
+
+  when: filesystem_validation_status == 'Healthy'

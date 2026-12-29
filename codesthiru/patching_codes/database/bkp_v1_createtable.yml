@@ -1,0 +1,596 @@
+---
+- name: Create DMZ patching reporting tables
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  become: false
+
+  vars:
+    db_host: "104.196.221.184"
+    db_port: 5432
+    db_name: "reporting"
+    db_user: "postgres"
+    db_password: "Reporting@123"
+
+  module_defaults:
+    community.postgresql.postgresql_query:
+      login_host: "{{ db_host }}"
+      login_port: "{{ db_port }}"
+      login_db: "{{ db_name }}"
+      login_user: "{{ db_user }}"
+      login_password: "{{ db_password }}"
+      ssl_mode: require
+
+  tasks:
+
+    # =====================================================
+    # Create Reporting Database
+    # =====================================================
+
+    - name: Create reporting database if not exists
+      community.postgresql.postgresql_db:
+        login_host: "{{ db_host }}"
+        login_port: "{{ db_port }}"
+        login_user: "{{ db_user }}"
+        login_password: "{{ db_password }}"
+        maintenance_db: postgres
+        name: "{{ db_name }}"
+        ssl_mode: require
+        state: present
+      no_log: true
+
+
+    # =====================================================
+    # Main Table - dmz_servers_patching
+    # =====================================================
+
+    - name: Set fact - Create main table query
+      ansible.builtin.set_fact:
+        main_table_query: |
+          CREATE TABLE IF NOT EXISTS public.dmz_servers_patching (
+
+              id BIGSERIAL NOT NULL,
+
+              last_checked_time TIMESTAMPTZ
+                  DEFAULT CURRENT_TIMESTAMP NOT NULL,
+
+              application_name VARCHAR(255) NOT NULL,
+              server_name VARCHAR(255) NOT NULL,
+              environment VARCHAR(50) NOT NULL,
+
+              os_family VARCHAR(50),
+              os_name VARCHAR(100),
+              os_version VARCHAR(100),
+
+              f5_device_name VARCHAR(255),
+              f5_pool_status VARCHAR(30),
+
+              current_stage VARCHAR(50) NOT NULL,
+              patching_status VARCHAR(30) NOT NULL,
+
+              remarks TEXT,
+
+              precheck_status VARCHAR(30) NOT NULL,
+              postcheck_status VARCHAR(30) NOT NULL,
+
+              reboot_time_precheck TIMESTAMPTZ,
+              reboot_time_postcheck TIMESTAMPTZ,
+
+              precheck_time TIMESTAMPTZ,
+              postcheck_time TIMESTAMPTZ,
+
+              change_request_id VARCHAR(100) NOT NULL,
+
+              CONSTRAINT pk_dmz_servers_patching
+                  PRIMARY KEY (
+                      server_name,
+                      change_request_id,
+                      patching_status
+                  )
+          );
+
+
+    - name: Create dmz_servers_patching table
+      community.postgresql.postgresql_query:
+        query: "{{ main_table_query }}"
+      no_log: true
+
+
+    # =====================================================
+    # Migrate Existing Composite Primary Key
+    # =====================================================
+
+    - name: Migrate existing primary key if required
+      community.postgresql.postgresql_query:
+        query: |
+          DO $$
+          BEGIN
+
+              IF EXISTS (
+                  SELECT 1
+                  FROM pg_constraint
+                  WHERE conrelid =
+                      'public.dmz_servers_patching'::regclass
+                  AND contype = 'p'
+                  AND pg_get_constraintdef(oid) =
+                      'PRIMARY KEY (server_name, change_request_id)'
+              )
+              THEN
+
+                  ALTER TABLE IF EXISTS
+                      public.dmz_servers_patching_logs
+                  DROP CONSTRAINT IF EXISTS
+                      fk_dmz_patching_record;
+
+                  ALTER TABLE public.dmz_servers_patching
+                  DROP CONSTRAINT pk_dmz_servers_patching;
+
+                  ALTER TABLE public.dmz_servers_patching
+                  ADD CONSTRAINT pk_dmz_servers_patching
+                  PRIMARY KEY (
+                      server_name,
+                      change_request_id,
+                      patching_status
+                  );
+
+              END IF;
+
+          END;
+          $$;
+      no_log: true
+
+
+    # =====================================================
+    # Logs Table - dmz_servers_patching_logs
+    # =====================================================
+
+    - name: Set fact - Create logs table query
+      ansible.builtin.set_fact:
+        logs_table_query: |
+          CREATE TABLE IF NOT EXISTS public.dmz_servers_patching_logs (
+
+              log_id BIGSERIAL PRIMARY KEY,
+              patching_id BIGINT NOT NULL,
+
+              last_checked_time TIMESTAMPTZ
+                  DEFAULT CURRENT_TIMESTAMP NOT NULL,
+
+              application_name VARCHAR(255) NOT NULL,
+              server_name VARCHAR(255) NOT NULL,
+              environment VARCHAR(50) NOT NULL,
+
+              os_family VARCHAR(50),
+              os_name VARCHAR(100),
+              os_version VARCHAR(100),
+
+              f5_device_name VARCHAR(255),
+              f5_pool_status VARCHAR(30),
+
+              current_stage VARCHAR(50) NOT NULL,
+              patching_status VARCHAR(30) NOT NULL,
+
+              remarks TEXT,
+
+              precheck_status VARCHAR(30) NOT NULL,
+              postcheck_status VARCHAR(30) NOT NULL,
+
+              reboot_time_precheck TIMESTAMPTZ,
+              reboot_time_postcheck TIMESTAMPTZ,
+
+              precheck_time TIMESTAMPTZ,
+              postcheck_time TIMESTAMPTZ,
+
+              change_request_id VARCHAR(100) NOT NULL,
+
+              CONSTRAINT fk_dmz_patching_record
+                  FOREIGN KEY (
+                      server_name,
+                      change_request_id,
+                      patching_status
+                  )
+                  REFERENCES public.dmz_servers_patching (
+                      server_name,
+                      change_request_id,
+                      patching_status
+                  )
+                  ON DELETE RESTRICT
+          );
+
+
+    - name: Create dmz_servers_patching_logs table
+      community.postgresql.postgresql_query:
+        query: "{{ logs_table_query }}"
+      no_log: true
+
+
+    # =====================================================
+    # Restore Foreign Key After Migration
+    # =====================================================
+
+    - name: Ensure checkpoint foreign key exists
+      community.postgresql.postgresql_query:
+        query: |
+          DO $$
+          BEGIN
+
+              IF NOT EXISTS (
+                  SELECT 1
+                  FROM pg_constraint
+                  WHERE conrelid =
+                      'public.dmz_servers_patching_logs'::regclass
+                  AND conname = 'fk_dmz_patching_record'
+              )
+              THEN
+
+                  ALTER TABLE public.dmz_servers_patching_logs
+                  ADD CONSTRAINT fk_dmz_patching_record
+                  FOREIGN KEY (
+                      server_name,
+                      change_request_id,
+                      patching_status
+                  )
+                  REFERENCES public.dmz_servers_patching (
+                      server_name,
+                      change_request_id,
+                      patching_status
+                  )
+                  ON DELETE RESTRICT
+                  NOT VALID;
+
+              END IF;
+
+          END;
+          $$;
+      no_log: true
+
+
+    # =====================================================
+    # Automatic Timestamp Function
+    # =====================================================
+
+    - name: Set fact - Timestamp function query
+      ansible.builtin.set_fact:
+        timestamp_function_query: |
+          CREATE OR REPLACE FUNCTION public.dmz_update_checked_time()
+          RETURNS TRIGGER AS $$
+          BEGIN
+
+              NEW.last_checked_time := clock_timestamp();
+
+              RETURN NEW;
+
+          END;
+          $$ LANGUAGE plpgsql;
+
+
+    - name: Create timestamp function
+      community.postgresql.postgresql_query:
+        query: "{{ timestamp_function_query }}"
+      no_log: true
+
+
+    # =====================================================
+    # Automatic Historical Logging Function
+    # =====================================================
+
+    - name: Set fact - Historical logging function query
+      ansible.builtin.set_fact:
+        logging_function_query: |
+          CREATE OR REPLACE FUNCTION public.dmz_insert_patching_log()
+          RETURNS TRIGGER AS $$
+          BEGIN
+
+              -- For existing checkpoints, append a log only
+              -- when precheck or postcheck status changes.
+
+              IF TG_OP = 'UPDATE' THEN
+
+                  IF OLD.precheck_status
+                     IS NOT DISTINCT FROM NEW.precheck_status
+
+                     AND OLD.postcheck_status
+                     IS NOT DISTINCT FROM NEW.postcheck_status
+
+                  THEN
+
+                      RETURN NEW;
+
+                  END IF;
+
+              END IF;
+
+
+              -- Append the initial or newly changed status.
+
+              INSERT INTO public.dmz_servers_patching_logs (
+
+                  patching_id,
+                  last_checked_time,
+
+                  application_name,
+                  server_name,
+                  environment,
+
+                  os_family,
+                  os_name,
+                  os_version,
+
+                  f5_device_name,
+                  f5_pool_status,
+
+                  current_stage,
+                  patching_status,
+
+                  remarks,
+
+                  precheck_status,
+                  postcheck_status,
+
+                  reboot_time_precheck,
+                  reboot_time_postcheck,
+
+                  precheck_time,
+                  postcheck_time,
+
+                  change_request_id
+
+              )
+
+              VALUES (
+
+                  NEW.id,
+                  NEW.last_checked_time,
+
+                  NEW.application_name,
+                  NEW.server_name,
+                  NEW.environment,
+
+                  NEW.os_family,
+                  NEW.os_name,
+                  NEW.os_version,
+
+                  NEW.f5_device_name,
+                  NEW.f5_pool_status,
+
+                  NEW.current_stage,
+                  NEW.patching_status,
+
+                  NEW.remarks,
+
+                  NEW.precheck_status,
+                  NEW.postcheck_status,
+
+                  NEW.reboot_time_precheck,
+                  NEW.reboot_time_postcheck,
+
+                  NEW.precheck_time,
+                  NEW.postcheck_time,
+
+                  NEW.change_request_id
+
+              );
+
+              RETURN NEW;
+
+          END;
+          $$ LANGUAGE plpgsql;
+
+
+    - name: Create historical logging function
+      community.postgresql.postgresql_query:
+        query: "{{ logging_function_query }}"
+      no_log: true
+
+
+    # =====================================================
+    # Create Database Triggers
+    # =====================================================
+
+    - name: Set fact - Database trigger queries
+      ansible.builtin.set_fact:
+        trigger_queries:
+
+          - |
+            DROP TRIGGER IF EXISTS trg_dmz_update_checked_time
+            ON public.dmz_servers_patching;
+
+          - |
+            CREATE TRIGGER trg_dmz_update_checked_time
+            BEFORE UPDATE
+            ON public.dmz_servers_patching
+            FOR EACH ROW
+            EXECUTE FUNCTION public.dmz_update_checked_time();
+
+          - |
+            DROP TRIGGER IF EXISTS trg_dmz_patching_logs
+            ON public.dmz_servers_patching;
+
+          - |
+            CREATE TRIGGER trg_dmz_patching_logs
+            AFTER INSERT OR UPDATE
+            ON public.dmz_servers_patching
+            FOR EACH ROW
+            EXECUTE FUNCTION public.dmz_insert_patching_log();
+
+
+    - name: Create database triggers
+      community.postgresql.postgresql_query:
+        query: "{{ trigger_queries }}"
+      no_log: true
+
+
+    # =====================================================
+    # Validate Tables
+    # =====================================================
+
+    - name: Validate created tables
+      community.postgresql.postgresql_query:
+        query: |
+          SELECT
+              table_name,
+              COUNT(*) AS column_count
+          FROM information_schema.columns
+          WHERE table_schema = 'public'
+          AND table_name IN (
+              'dmz_servers_patching',
+              'dmz_servers_patching_logs'
+          )
+          GROUP BY table_name
+          ORDER BY table_name;
+      register: table_result
+      changed_when: false
+      no_log: true
+
+
+    - name: Validate expected column counts
+      ansible.builtin.assert:
+        that:
+          - table_result.query_result | length == 2
+          - table_result.query_result[0].column_count | int == 20
+          - table_result.query_result[1].column_count | int == 21
+        success_msg: "Both tables validated successfully."
+        fail_msg: "Database table structure does not match."
+
+
+    - name: Display created tables
+      ansible.builtin.debug:
+        var: table_result.query_result
+
+
+    # =====================================================
+    # Validate Composite Primary Key
+    # =====================================================
+
+    - name: Validate main table primary key
+      community.postgresql.postgresql_query:
+        query: |
+          SELECT
+              conname AS constraint_name,
+              pg_get_constraintdef(oid) AS definition
+          FROM pg_constraint
+          WHERE conrelid =
+              'public.dmz_servers_patching'::regclass
+          AND contype = 'p';
+      register: primary_key_result
+      changed_when: false
+      no_log: true
+
+
+    - name: Validate composite primary key
+      ansible.builtin.assert:
+        that:
+          - primary_key_result.query_result | length == 1
+          - >-
+            primary_key_result.query_result[0].definition ==
+            'PRIMARY KEY (server_name, change_request_id, patching_status)'
+        success_msg: "Composite primary key validated successfully."
+        fail_msg: "Composite primary key configuration is incorrect."
+
+
+    - name: Display primary key configuration
+      ansible.builtin.debug:
+        var: primary_key_result.query_result
+
+
+    # =====================================================
+    # Validate Foreign Key
+    # =====================================================
+
+    - name: Validate logs table foreign key
+      community.postgresql.postgresql_query:
+        query: |
+          SELECT
+              conname AS constraint_name,
+              convalidated AS validated,
+              pg_get_constraintdef(oid) AS definition
+          FROM pg_constraint
+          WHERE conrelid =
+              'public.dmz_servers_patching_logs'::regclass
+          AND contype = 'f'
+          AND conname = 'fk_dmz_patching_record';
+      register: foreign_key_result
+      changed_when: false
+      no_log: true
+
+
+    - name: Validate composite foreign key
+      ansible.builtin.assert:
+        that:
+          - foreign_key_result.query_result | length == 1
+          - >-
+            'FOREIGN KEY (server_name, change_request_id, patching_status)'
+            in foreign_key_result.query_result[0].definition
+        success_msg: "Composite foreign key configured successfully."
+        fail_msg: "Composite foreign key configuration is incorrect."
+
+
+    - name: Display foreign key configuration
+      ansible.builtin.debug:
+        var: foreign_key_result.query_result
+
+
+    # =====================================================
+    # Validate Database Triggers
+    # =====================================================
+
+    - name: Validate database triggers
+      community.postgresql.postgresql_query:
+        query: |
+          SELECT
+              tgname AS trigger_name,
+              tgenabled AS enabled,
+              pg_get_triggerdef(oid) AS definition
+          FROM pg_trigger
+          WHERE tgrelid =
+              'public.dmz_servers_patching'::regclass
+          AND NOT tgisinternal
+          AND tgname IN (
+              'trg_dmz_update_checked_time',
+              'trg_dmz_patching_logs'
+          )
+          ORDER BY tgname;
+      register: trigger_result
+      changed_when: false
+      no_log: true
+
+
+    - name: Validate both triggers are enabled
+      ansible.builtin.assert:
+        that:
+          - trigger_result.query_result | length == 2
+          - trigger_result.query_result[0].enabled == 'O'
+          - trigger_result.query_result[1].enabled == 'O'
+          - >-
+            'AFTER INSERT OR UPDATE' in
+            trigger_result.query_result[0].definition
+          - >-
+            'BEFORE UPDATE' in
+            trigger_result.query_result[1].definition
+        success_msg: "Both database triggers validated successfully."
+        fail_msg: "Database trigger configuration is incorrect."
+
+
+    - name: Display database triggers
+      ansible.builtin.debug:
+        var: trigger_result.query_result
+
+
+    # =====================================================
+    # Final Status
+    # =====================================================
+
+    - name: Display database setup completion status
+      ansible.builtin.debug:
+        msg:
+          - "DMZ patching reporting database setup completed."
+          - "Main table: dmz_servers_patching"
+          - "Logs table: dmz_servers_patching_logs"
+          - "Main table columns: 20"
+          - "Logs table columns: 21"
+          - "Primary key: server_name + change_request_id + patching_status"
+          - "Composite foreign key: Configured"
+          - "Automatic timestamp trigger: Enabled"
+          - "Automatic historical logging trigger: Enabled"
+          - "Initial checkpoint logging: Enabled"
+          - "Status change logging: Enabled"
+          - "Duplicate historical log prevention: Enabled"

@@ -1,0 +1,102 @@
+---
+# =====================================================
+# Load Database Configuration
+# =====================================================
+
+- name: Load database configuration
+  ansible.builtin.include_vars:
+    file: "{{ playbook_dir }}/vars/database_details.yml"
+  no_log: true
+
+
+# =====================================================
+# Retrieve Failed Precheck Servers
+# =====================================================
+
+- name: Retrieve failed precheck servers from Oracle
+  delegate_to: localhost
+  become: false
+  run_once: true
+
+  module_defaults:
+    opitzconsulting.ansible_oracle.oracle_sql:
+      hostname: "{{ db_host }}"
+      port: "{{ db_port }}"
+      service_name: "{{ db_service }}"
+      user: "{{ db_user }}"
+      password: "{{ db_password }}"
+
+  block:
+
+    # =================================================
+    # Checkpoint 1 - Validate Database Configuration
+    # =================================================
+
+    - name: Check Oracle connection settings
+      ansible.builtin.assert:
+        that:
+          - db_host | default('') | length > 0
+          - db_port | default(0) | int > 0
+          - db_service | default('') | length > 0
+          - db_user | default('') | length > 0
+          - db_password | default('') | length > 0
+        fail_msg: "Invalid Oracle database configuration"
+      no_log: true
+
+
+    # =================================================
+    # Checkpoint 2 - Execute Oracle Query
+    # =================================================
+
+    - name: Query failed precheck servers
+      opitzconsulting.ansible_oracle.oracle_sql:
+        sql: |-
+          SELECT DISTINCT
+              dsp.SERVER_NAME AS HOSTNAME
+          FROM ANSIBLE_DEV.DMZ_SERVERS_PATCHING dsp
+          WHERE dsp.PRECHECK_STATUS = 'Failed'
+          AND dsp.CHECKPOINT_DETAIL IN (
+              'Filesystem Discovery',
+              'Hung Filesystem Detection',                                                       
+              'Expected Registration Endpoint Connectivity',                            
+              'Registration Connectivity Check',                                  
+              'Server Space Check /',
+              'Server Space Check /boot/efi'
+          )
+          ORDER BY dsp.SERVER_NAME
+
+      register: oracle_query_result
+      changed_when: false
+      no_log: true
+
+
+    # =================================================
+    # Checkpoint 3 - Extract Hostnames
+    # =================================================
+
+    - name: Set failed precheck server list
+      ansible.builtin.set_fact:
+        failed_precheck_servers: >-
+          {{
+            oracle_query_result.msg
+            | flatten
+            | reject('none')
+            | unique
+            | list
+          }}
+
+
+    # =================================================
+    # Checkpoint 4 - Display Failed Servers
+    # =================================================
+
+    - name: Display failed precheck servers
+      ansible.builtin.debug:
+        var: failed_precheck_servers
+
+
+    - name: Display failed precheck server count
+      ansible.builtin.debug:
+        msg: >-
+          Total failed precheck servers:
+          {{ failed_precheck_servers | length }}

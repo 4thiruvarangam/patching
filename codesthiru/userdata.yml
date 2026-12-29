@@ -1,0 +1,138 @@
+---
+- name: User account health check
+  hosts: localhost
+  gather_facts: false
+
+  vars:
+    users_to_check:
+      - test1
+      - test2
+      - test3
+      - test4
+
+  tasks:
+
+    ###########################################################
+    # Get reference user information from MySQL
+    ###########################################################
+
+    - name: Get user details from database
+      community.mysql.mysql_query:
+        login_host: "localhost"
+        login_db: "userdata"
+        login_user: "root"
+        login_password: "RootPass123!"
+        query: "SELECT * FROM users WHERE Username = '{{ item }}';"
+      become: false
+      delegate_to: localhost
+      loop: "{{ users_to_check }}"
+      register: get_user_data
+
+    ###########################################################
+    # Build reference data from database
+    ###########################################################
+
+    - name: Create reference data for users
+      ansible.builtin.set_fact:
+        reference_data_users: >-
+          {{
+            reference_data_users | default([]) +
+            [{
+              'Username': item.query_result[0][0].Username,
+              'Uid': item.query_result[0][0].Uid | int,
+              'Gid': item.query_result[0][0].Gid | int,
+              'Home': item.query_result[0][0].Home
+            }]
+          }}
+      loop: "{{ get_user_data.results }}"
+      when: item.rowcount[0] | int > 0
+      loop_control:
+        label: "{{ item.item }}"
+
+    ###########################################################
+    # Get actual user information from Linux server
+    ###########################################################
+
+    - name: Get user info from server
+      ansible.builtin.getent:
+        database: passwd
+        key: "{{ item }}"
+      loop: "{{ users_to_check }}"
+      register: get_user_data_server
+      failed_when: false
+
+    ###########################################################
+    # Build server user data
+    # Missing users such as test4 are skipped here
+    ###########################################################
+
+    - name: Create server user data
+      ansible.builtin.set_fact:
+        server_data_users: >-
+          {{
+            server_data_users | default([]) +
+            [{
+              'Username': item.item,
+              'Uid': item.ansible_facts.getent_passwd[item.item][1] | int,
+              'Gid': item.ansible_facts.getent_passwd[item.item][2] | int,
+              'Home': item.ansible_facts.getent_passwd[item.item][4]
+            }]
+          }}
+      loop: "{{ get_user_data_server.results }}"
+      when:
+        - not (item.failed | default(false))
+        - item.ansible_facts is defined
+        - item.ansible_facts.getent_passwd is defined
+      loop_control:
+        label: "{{ item.item }}"
+
+    ###########################################################
+    # Compare users that exist on the server
+    ###########################################################
+
+    - name: Compare database and server user information
+      ansible.builtin.debug:
+        msg:
+          - "Server : {{ inventory_hostname }}"
+          - "User   : {{ item.Username }}"
+          - "UID    : DB={{ item.Uid }} Server={{ server_user.Uid }} -> {{ 'MATCH' if item.Uid | int == server_user.Uid | int else 'UNMATCH' }}"
+          - "GID    : DB={{ item.Gid }} Server={{ server_user.Gid }} -> {{ 'MATCH' if item.Gid | int == server_user.Gid | int else 'UNMATCH' }}"
+          - "Home   : DB={{ item.Home }} Server={{ server_user.Home }} -> {{ 'MATCH' if item.Home == server_user.Home else 'UNMATCH' }}"
+      loop: "{{ reference_data_users | default([]) }}"
+      vars:
+        server_user: >-
+          {{
+            server_data_users
+            | default([])
+            | selectattr('Username', 'equalto', item.Username)
+            | first
+          }}
+      when: >-
+        (
+          server_data_users
+          | default([])
+          | selectattr('Username', 'equalto', item.Username)
+          | list
+          | length
+        ) > 0
+      loop_control:
+        label: "{{ item.Username }}"
+
+    ###########################################################
+    # Print users that do not exist on server
+    ###########################################################
+
+    - name: Print users not found on server
+      ansible.builtin.debug:
+        msg: "Server={{ inventory_hostname }} | User={{ item }} | Status=NOT EXISTS"
+      loop: "{{ users_to_check }}"
+      when: >-
+        (
+          server_data_users
+          | default([])
+          | selectattr('Username', 'equalto', item)
+          | list
+          | length
+        ) == 0
+      loop_control:
+        label: "{{ item }}"

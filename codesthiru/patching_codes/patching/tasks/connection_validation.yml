@@ -1,0 +1,195 @@
+---
+# =====================================================
+# Initialize Connection Validation Status
+# =====================================================
+
+- name: Initialize connection validation status
+  ansible.builtin.set_fact:
+    dns_validation_status: false
+    ssh_validation_status: false
+    sudo_validation_status: false
+
+
+# =====================================================
+# Checkpoint 1 - DNS Resolution
+# =====================================================
+
+- name: Check DNS resolution
+  ansible.builtin.command:
+    argv:
+      - getent
+      - ahosts
+      - "{{ hostvars[inventory_hostname].ansible_host | default(inventory_hostname) }}"
+  delegate_to: localhost
+  connection: local
+  become: false
+  register: dns_test
+  changed_when: false
+  failed_when: false
+  vars:
+    ansible_python_interpreter: "{{ ansible_playbook_python }}"
+
+
+- name: Set DNS validation status
+  ansible.builtin.set_fact:
+    dns_validation_status: >-
+      {{
+        (dns_test.rc | default(1) | int) == 0
+      }}
+
+
+- name: Update DNS resolution status in database
+  ansible.builtin.include_tasks:
+    file: "{{ playbook_dir }}/tasks/handle_precheck_failure.yml"
+  vars:
+    validation_checkpoint: "DNS Resolution"
+
+    validation_status: >-
+      {{
+        'Success' if (dns_validation_status | bool)
+        else 'Failed'
+      }}
+
+    validation_message: >-
+      {{
+        'SUCCESS - DNS resolution is Success'
+        if (dns_validation_status | bool)
+        else
+        'ERROR - DNS resolution failed | Server: '
+        ~ inventory_hostname
+        ~ ' | Details: '
+        ~ (dns_test.stderr | default('Hostname resolution failed', true))
+      }}
+
+
+# =====================================================
+# Checkpoint 2 - SSH Connectivity
+# =====================================================
+
+- name: Perform SSH connectivity validation
+  when: dns_validation_status | bool
+  block:
+
+    - name: Check SSH connection
+      ansible.builtin.command: uptime
+      register: connection_test
+      changed_when: false
+      become: false
+      ignore_errors: true
+      ignore_unreachable: true
+
+
+    - name: Set SSH validation status
+      ansible.builtin.set_fact:
+        ssh_validation_status: >-
+          {{
+            not (connection_test is unreachable)
+            and not (connection_test is failed)
+            and (connection_test.rc | default(1) | int) == 0
+          }}
+
+
+    - name: Update SSH connection status in database
+      ansible.builtin.include_tasks:
+        file: "{{ playbook_dir }}/tasks/handle_precheck_failure.yml"
+      vars:
+        validation_checkpoint: "SSH Connection"
+
+        validation_status: >-
+          {{
+            'Success' if (ssh_validation_status | bool)
+            else 'Failed'
+          }}
+
+        validation_message: >-
+          {{
+            'SUCCESS - SSH connection is Success'
+            if (ssh_validation_status | bool)
+            else
+            'ERROR - SSH connection failed | Server: '
+            ~ inventory_hostname
+            ~ ' | Details: '
+            ~ (connection_test.msg | default('SSH validation failed', true))
+            ~ ' | Error: '
+            ~ (connection_test.stderr | default(''))
+          }}
+
+
+# =====================================================
+# Checkpoint 3 - SUDO Privilege Validation
+# =====================================================
+
+- name: Perform sudo privilege validation
+  when:
+    - dns_validation_status | bool
+    - ssh_validation_status | bool
+  block:
+
+    - name: Check sudo privilege escalation
+      ansible.builtin.command: id -u
+      register: sudo_test
+      changed_when: false
+      become: true
+      become_method: sudo
+      become_user: root
+      ignore_errors: true
+      ignore_unreachable: true
+
+
+    - name: Set sudo validation status
+      ansible.builtin.set_fact:
+        sudo_validation_status: >-
+          {{
+            not (sudo_test is unreachable)
+            and not (sudo_test is failed)
+            and (sudo_test.rc | default(1) | int) == 0
+            and (sudo_test.stdout | default('') | trim) == '0'
+          }}
+
+
+    - name: Update sudo access status in database
+      ansible.builtin.include_tasks:
+        file: "{{ playbook_dir }}/tasks/handle_precheck_failure.yml"
+      vars:
+        validation_checkpoint: "SUDO Access"
+
+        validation_status: >-
+          {{
+            'Success' if (sudo_validation_status | bool)
+            else 'Failed'
+          }}
+
+        validation_message: >-
+          {{
+            'SUCCESS - SUDO access is Success'
+            if (sudo_validation_status | bool)
+            else
+            'ERROR - SUDO access failed | Server: '
+            ~ inventory_hostname
+            ~ ' | Expected UID: 0'
+            ~ ' | Actual UID: '
+            ~ (sudo_test.stdout | default('Unavailable', true) | trim)
+            ~ ' | Details: '
+            ~ (sudo_test.msg | default(''))
+            ~ ' | Error: '
+            ~ (sudo_test.stderr | default(''))
+          }}
+
+
+# =====================================================
+# Overall Connection Validation
+# =====================================================
+
+- name: Display successful connection validation
+  ansible.builtin.debug:
+    msg:
+      - "Server: {{ inventory_hostname }}"
+      - "DNS Resolution: SUCCESS"
+      - "SSH Connectivity: SUCCESS"
+      - "SUDO Privilege Escalation: SUCCESS"
+      - "Connection Validation: SUCCESS"
+      - "Proceeding to operating system detection"
+  when:
+    - dns_validation_status | bool
+    - ssh_validation_status | bool
+    - sudo_validation_status | bool

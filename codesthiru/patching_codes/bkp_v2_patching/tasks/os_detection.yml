@@ -1,0 +1,142 @@
+---
+# =====================================================
+# Identify Windows Connection Type
+# =====================================================
+
+- name: Identify Windows connection type
+  ansible.builtin.set_fact:
+    is_windows_server: >-
+      {{
+        (ansible_connection | default('ssh')).split('.')[-1]
+        in ['winrm', 'psrp']
+      }}
+
+
+# =====================================================
+# Collect Unix Operating System Information
+# =====================================================
+
+- name: Collect Unix operating system information
+  ansible.builtin.setup:
+    gather_subset:
+      - "!all"
+      - "!min"
+      - distribution
+    filter:
+      - ansible_os_family
+  become: false
+  register: unix_os_facts
+  changed_when: false
+  failed_when: false
+  ignore_unreachable: true
+  when: not (is_windows_server | bool)
+
+
+# =====================================================
+# Collect Windows Operating System Information
+# =====================================================
+
+- name: Collect Windows operating system information
+  ansible.windows.setup:
+  become: false
+  register: windows_os_facts
+  changed_when: false
+  failed_when: false
+  ignore_unreachable: true
+  when: is_windows_server | bool
+
+
+# =====================================================
+# Identify Operating System Family
+# =====================================================
+
+- name: Set operating system family
+  ansible.builtin.set_fact:
+    detected_os_family: >-
+      {{
+        (
+          (
+            windows_os_facts if (is_windows_server | bool)
+            else unix_os_facts
+          ).ansible_facts | default({})
+        ).ansible_os_family | default('Unknown')
+      }}
+
+
+# =====================================================
+# Categorize Operating System
+# =====================================================
+
+- name: Categorize operating system
+  ansible.builtin.set_fact:
+    detected_os_type: >-
+      {{
+        'Unix' if detected_os_family in ['RedHat', 'Suse']
+        else 'Windows' if detected_os_family == 'Windows'
+        else 'Unsupported'
+      }}
+
+
+# =====================================================
+# Display Detected Operating System
+# =====================================================
+
+- name: Display detected operating system
+  ansible.builtin.debug:
+    msg:
+      - "Server: {{ inventory_hostname }}"
+      - "OS Family: {{ detected_os_family }}"
+      - "OS Type: {{ detected_os_type }}"
+
+
+# =====================================================
+# Handle Operating System Detection Failure
+# =====================================================
+
+- name: Handle operating system detection failure
+  ansible.builtin.include_tasks:
+    file: "{{ playbook_dir }}/tasks/handle_precheck_failure.yml"
+  vars:
+    validation_error: >-
+      ERROR - OS Detection Failure |
+      Server: {{ inventory_hostname }} |
+      Details: {{
+        (
+          windows_os_facts if (is_windows_server | bool)
+          else unix_os_facts
+        ).msg | default('OS family information unavailable')
+      }}
+  when: detected_os_family == 'Unknown'
+
+
+# =====================================================
+# Handle Unsupported Operating System
+# =====================================================
+
+- name: Handle unsupported operating system
+  ansible.builtin.include_tasks:
+    file: "{{ playbook_dir }}/tasks/handle_precheck_failure.yml"
+  vars:
+    validation_error: >-
+      ERROR - Unsupported Operating System |
+      Server: {{ inventory_hostname }} |
+      OS Family: {{ detected_os_family }} |
+      Supported Operating Systems: RedHat, SUSE and Windows
+  when:
+    - detected_os_family != 'Unknown'
+    - detected_os_type == 'Unsupported'
+
+
+# =====================================================
+# Display Successful Operating System Validation
+# =====================================================
+
+- name: Display successful operating system validation
+  ansible.builtin.debug:
+    msg:
+      - "Server: {{ inventory_hostname }}"
+      - "OS Family: {{ detected_os_family }}"
+      - "OS Type: {{ detected_os_type }}"
+      - "OS Detection: SUCCESS"
+      - "Proceeding to next precheck validation"
+  when: detected_os_type in ['Unix', 'Windows']

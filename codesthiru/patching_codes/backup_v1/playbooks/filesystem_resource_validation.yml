@@ -1,0 +1,887 @@
+---
+- name: Linux filesystem and resource validation
+  hosts: localhost
+  gather_facts: false
+  become: true
+
+  vars:
+
+    check_phase: pre
+
+    report_base_path: /var/tmp/patching_reports
+    report_path: "{{ report_base_path }}/{{ run_id }}"
+
+    fs_timeout: 30
+    network_mount_timeout: 10
+
+    fs_max_used_pct: 85
+    fs_max_inode_pct: 85
+
+    memory_min_available_mb: 512
+    swap_max_used_pct: 80
+
+    fs_min_free_mb:
+      /: 2048
+      /boot: 300
+      /var: 2048
+      /usr: 1024
+      /tmp: 512
+
+    network_fs_types:
+      - nfs
+      - nfs4
+      - cifs
+      - smb3
+
+    excluded_fs_types:
+      - tmpfs
+      - devtmpfs
+      - proc
+      - sysfs
+      - cgroup
+      - cgroup2
+      - squashfs
+      - autofs
+      - devpts
+      - swap
+      - none
+
+  environment:
+    LC_ALL: C
+    LANG: C
+
+  tasks:
+
+    # =====================================================
+    # 00. INITIALIZATION
+    # =====================================================
+
+    - name: Validate input parameters
+      ansible.builtin.assert:
+        that:
+          - check_phase in ['pre', 'post']
+          - run_id is defined
+          - (run_id | default('')) is match('^[A-Za-z0-9_-]+$')
+        fail_msg: "Provide a valid check_phase and run_id"
+
+    - name: Gather minimum system facts
+      ansible.builtin.setup:
+        gather_subset:
+          - "!all"
+          - "!min"
+          - platform
+
+    - name: Initialize filesystem validation variables
+      ansible.builtin.set_fact:
+        active_mounts: []
+        persistent_mounts: []
+        required_mounts: []
+        missing_mounts: []
+        network_mounts: []
+        unresponsive_mounts: []
+        filesystem_usage: []
+        filesystem_inodes: []
+        filesystem_free_space: []
+        filesystem_issues: []
+        resource_warnings: []
+        block_devices: []
+
+    # =====================================================
+    # 01. HUNG DF COMMAND DETECTION
+    # =====================================================
+
+    - name: Check whether df command is responding
+      ansible.builtin.command:
+        argv:
+          - timeout
+          - "-k"
+          - "5"
+          - "{{ fs_timeout | string }}"
+          - df
+          - "-h"
+      register: df_health
+      changed_when: false
+      failed_when: false
+
+    - name: Record df command failure
+      ansible.builtin.set_fact:
+        filesystem_issues: >-
+          {{
+            filesystem_issues +
+            [{
+              'check': 'df_health',
+              'message': 'df command failed or timed out',
+              'rc': df_health.rc | default(-1)
+            }]
+          }}
+      when: df_health.rc | default(-1) != 0
+
+    # =====================================================
+    # 02. COLLECT ACTIVE MOUNTS
+    # =====================================================
+
+    - name: Collect active filesystem mounts
+      ansible.builtin.command:
+        argv:
+          - timeout
+          - "-k"
+          - "5"
+          - "{{ fs_timeout | string }}"
+          - findmnt
+          - "--kernel"
+          - "--list"
+          - "--json"
+          - "--output"
+          - "SOURCE,TARGET,FSTYPE,OPTIONS"
+      register: active_mount_result
+      changed_when: false
+      failed_when: false
+
+    - name: Convert active mounts to structured data
+      ansible.builtin.set_fact:
+        active_mounts: >-
+          {{
+            (active_mount_result.stdout | from_json)
+            .filesystems | default([])
+          }}
+      when: active_mount_result.rc | default(-1) == 0
+
+    - name: Record active mount collection failure
+      ansible.builtin.set_fact:
+        filesystem_issues: >-
+          {{
+            filesystem_issues +
+            [{
+              'check': 'active_mounts',
+              'message': 'Unable to collect active mounts'
+            }]
+          }}
+      when: active_mount_result.rc | default(-1) != 0
+
+    # =====================================================
+    # 03. UNRESPONSIVE NFS/CIFS MOUNTS
+    # =====================================================
+
+    - name: Identify network filesystem mounts
+      ansible.builtin.set_fact:
+        network_mounts: >-
+          {{
+            active_mounts
+            | selectattr('fstype', 'in', network_fs_types)
+            | list
+          }}
+
+    - name: Validate individual network mounts
+      ansible.builtin.command:
+        argv:
+          - timeout
+          - "-k"
+          - "2"
+          - "{{ network_mount_timeout | string }}"
+          - stat
+          - "-f"
+          - "--"
+          - "{{ item.target }}"
+      loop: "{{ network_mounts }}"
+      loop_control:
+        label: "{{ item.target }}"
+      register: network_mount_health
+      changed_when: false
+      failed_when: false
+
+    - name: Identify unresponsive network mounts
+      ansible.builtin.set_fact:
+        unresponsive_mounts: >-
+          {{
+            unresponsive_mounts +
+            [{
+              'source': item.item.source,
+              'mount': item.item.target,
+              'fstype': item.item.fstype,
+              'rc': item.rc | default(-1),
+              'error': item.stderr | default('')
+            }]
+          }}
+      loop: "{{ network_mount_health.results | default([]) }}"
+      loop_control:
+        label: "{{ item.item.target }}"
+      when: item.rc | default(-1) != 0
+
+    - name: Record unresponsive network mount issue
+      ansible.builtin.set_fact:
+        filesystem_issues: >-
+          {{
+            filesystem_issues +
+            [{
+              'check': 'network_mounts',
+              'message': 'One or more network mounts are unresponsive',
+              'mounts': unresponsive_mounts
+            }]
+          }}
+      when: unresponsive_mounts | length > 0
+
+    # =====================================================
+    # 04. PERSISTENT FILESYSTEM COLLECTION
+    # =====================================================
+
+    - name: Collect persistent filesystems from fstab
+      ansible.builtin.command:
+        argv:
+          - timeout
+          - "-k"
+          - "5"
+          - "{{ fs_timeout | string }}"
+          - findmnt
+          - "--fstab"
+          - "--list"
+          - "--json"
+          - "--output"
+          - "SOURCE,TARGET,FSTYPE,OPTIONS"
+      register: fstab_result
+      changed_when: false
+      failed_when: false
+
+    - name: Convert fstab information to structured data
+      ansible.builtin.set_fact:
+        persistent_mounts: >-
+          {{
+            (fstab_result.stdout | from_json)
+            .filesystems | default([])
+          }}
+      when: fstab_result.rc | default(-1) == 0
+
+    - name: Record fstab collection failure
+      ansible.builtin.set_fact:
+        filesystem_issues: >-
+          {{
+            filesystem_issues +
+            [{
+              'check': 'persistent_mounts',
+              'message': 'Unable to collect persistent mounts'
+            }]
+          }}
+      when: fstab_result.rc | default(-1) != 0
+
+    - name: Identify required persistent mounts
+      ansible.builtin.set_fact:
+        required_mounts: "{{ required_mounts + [item] }}"
+      loop: "{{ persistent_mounts }}"
+      loop_control:
+        label: "{{ item.target }}"
+      when:
+        - item.fstype not in excluded_fs_types
+        - "'noauto' not in (item.options | default('', true)).split(',')"
+        - "'x-systemd.automount' not in (item.options | default('', true)).split(',')"
+
+    # =====================================================
+    # 05. MISSING FILESYSTEM MOUNT VALIDATION
+    # =====================================================
+
+    - name: Identify missing persistent mounts
+      ansible.builtin.set_fact:
+        missing_mounts: >-
+          {{
+            missing_mounts +
+            [{
+              'source': item.source,
+              'mount': item.target,
+              'fstype': item.fstype
+            }]
+          }}
+      loop: "{{ required_mounts }}"
+      loop_control:
+        label: "{{ item.target }}"
+      when:
+        - active_mount_result.rc | default(-1) == 0
+        - fstab_result.rc | default(-1) == 0
+        - item.target not in
+          (active_mounts | map(attribute='target') | list)
+
+    - name: Record missing filesystem mount issue
+      ansible.builtin.set_fact:
+        filesystem_issues: >-
+          {{
+            filesystem_issues +
+            [{
+              'check': 'missing_mounts',
+              'message': 'Required persistent mounts are missing',
+              'mounts': missing_mounts
+            }]
+          }}
+      when: missing_mounts | length > 0
+
+    # =====================================================
+    # 06. FILESYSTEM UTILIZATION
+    # =====================================================
+
+    - name: Collect filesystem utilization
+      ansible.builtin.command:
+        argv:
+          - timeout
+          - "-k"
+          - "5"
+          - "{{ fs_timeout | string }}"
+          - df
+          - "-Pk"
+          - "-l"
+          - "-x"
+          - tmpfs
+          - "-x"
+          - devtmpfs
+          - "-x"
+          - squashfs
+      register: fs_usage_result
+      changed_when: false
+      failed_when: false
+      when:
+        - df_health.rc | default(-1) == 0
+        - unresponsive_mounts | length == 0
+
+    - name: Parse filesystem utilization
+      ansible.builtin.set_fact:
+        filesystem_usage: >-
+          {{
+            filesystem_usage +
+            [{
+              'filesystem': fields[0],
+              'total_mb': ((fields[1] | int) / 1024) | int,
+              'used_mb': ((fields[2] | int) / 1024) | int,
+              'available_mb': ((fields[3] | int) / 1024) | int,
+              'used_pct': fields[4] | replace('%', '') | int,
+              'mount': fields[5],
+              'threshold_pct': fs_max_used_pct | int,
+              'status':
+                'FAIL'
+                if (fields[4] | replace('%', '') | int)
+                   > (fs_max_used_pct | int)
+                else 'PASS'
+            }]
+          }}
+      vars:
+        fields: "{{ item.split(None, 5) }}"
+      loop: "{{ (fs_usage_result.stdout_lines | default([]))[1:] }}"
+      loop_control:
+        label: "{{ item }}"
+      when:
+        - fs_usage_result.rc | default(-1) == 0
+        - fields | length == 6
+
+    - name: Record filesystem utilization collection failure
+      ansible.builtin.set_fact:
+        filesystem_issues: >-
+          {{
+            filesystem_issues +
+            [{
+              'check': 'filesystem_utilization',
+              'message': 'Filesystem utilization failed or was skipped'
+            }]
+          }}
+      when: fs_usage_result.rc | default(-1) != 0
+
+    - name: Record filesystem utilization threshold violations
+      ansible.builtin.set_fact:
+        filesystem_issues: >-
+          {{
+            filesystem_issues +
+            [{
+              'check': 'filesystem_utilization',
+              'mount': item.mount,
+              'used_pct': item.used_pct,
+              'threshold_pct': fs_max_used_pct | int
+            }]
+          }}
+      loop: "{{ filesystem_usage }}"
+      loop_control:
+        label: "{{ item.mount }}"
+      when: item.status == 'FAIL'
+
+    # =====================================================
+    # 07. MINIMUM FREE-SPACE THRESHOLD
+    # =====================================================
+
+    - name: Check available space for required paths
+      ansible.builtin.command:
+        argv:
+          - timeout
+          - "-k"
+          - "5"
+          - "{{ fs_timeout | string }}"
+          - df
+          - "-Pk"
+          - "--"
+          - "{{ item.key }}"
+      loop: "{{ fs_min_free_mb | dict2items }}"
+      loop_control:
+        label: "{{ item.key }}"
+      register: fs_free_result
+      changed_when: false
+      failed_when: false
+      when:
+        - df_health.rc | default(-1) == 0
+        - unresponsive_mounts | length == 0
+
+    - name: Validate minimum free-space thresholds
+      ansible.builtin.set_fact:
+        filesystem_free_space: >-
+          {{
+            filesystem_free_space +
+            [{
+              'path': item.item.key,
+              'mount': fields[5],
+              'available_mb': available_mb | int,
+              'minimum_mb': item.item.value | int,
+              'status':
+                'PASS'
+                if (available_mb | int) >= (item.item.value | int)
+                else 'FAIL'
+            }]
+          }}
+      vars:
+        fields: "{{ (item.stdout_lines | last).split(None, 5) }}"
+        available_mb: "{{ ((fields[3] | int) / 1024) | int }}"
+      loop: "{{ fs_free_result.results | default([]) }}"
+      loop_control:
+        label: "{{ item.item.key }}"
+      when:
+        - item.rc | default(-1) == 0
+        - item.stdout_lines | default([]) | length > 1
+        - fields | length == 6
+
+    - name: Record free-space collection failures
+      ansible.builtin.set_fact:
+        filesystem_issues: >-
+          {{
+            filesystem_issues +
+            [{
+              'check': 'minimum_free_space',
+              'path': item.item.key,
+              'message': 'Free-space check failed or was skipped'
+            }]
+          }}
+      loop: "{{ fs_free_result.results | default([]) }}"
+      loop_control:
+        label: "{{ item.item.key }}"
+      when: item.rc | default(-1) != 0
+
+    - name: Record insufficient free-space issues
+      ansible.builtin.set_fact:
+        filesystem_issues: >-
+          {{
+            filesystem_issues +
+            [{
+              'check': 'minimum_free_space',
+              'path': item.path,
+              'available_mb': item.available_mb,
+              'minimum_mb': item.minimum_mb
+            }]
+          }}
+      loop: "{{ filesystem_free_space }}"
+      loop_control:
+        label: "{{ item.path }}"
+      when: item.status == 'FAIL'
+
+    # =====================================================
+    # 08. FILESYSTEM INODE UTILIZATION
+    # =====================================================
+
+    - name: Collect filesystem inode utilization
+      ansible.builtin.command:
+        argv:
+          - timeout
+          - "-k"
+          - "5"
+          - "{{ fs_timeout | string }}"
+          - df
+          - "-Pi"
+          - "-l"
+          - "-x"
+          - tmpfs
+          - "-x"
+          - devtmpfs
+          - "-x"
+          - squashfs
+      register: fs_inode_result
+      changed_when: false
+      failed_when: false
+      when:
+        - df_health.rc | default(-1) == 0
+        - unresponsive_mounts | length == 0
+
+    - name: Parse filesystem inode utilization
+      ansible.builtin.set_fact:
+        filesystem_inodes: >-
+          {{
+            filesystem_inodes +
+            [{
+              'filesystem': fields[0],
+              'total_inodes': fields[1] | int,
+              'used_inodes': fields[2] | int,
+              'free_inodes': fields[3] | int,
+              'used_pct':
+                (fields[4] | replace('%', '') | int)
+                if fields[4] != '-' else none,
+              'mount': fields[5],
+              'threshold_pct': fs_max_inode_pct | int,
+              'status':
+                'NOT_APPLICABLE'
+                if fields[4] == '-'
+                else (
+                  'FAIL'
+                  if (fields[4] | replace('%', '') | int)
+                     > (fs_max_inode_pct | int)
+                  else 'PASS'
+                )
+            }]
+          }}
+      vars:
+        fields: "{{ item.split(None, 5) }}"
+      loop: "{{ (fs_inode_result.stdout_lines | default([]))[1:] }}"
+      loop_control:
+        label: "{{ item }}"
+      when:
+        - fs_inode_result.rc | default(-1) == 0
+        - fields | length == 6
+
+    - name: Record inode collection failure
+      ansible.builtin.set_fact:
+        filesystem_issues: >-
+          {{
+            filesystem_issues +
+            [{
+              'check': 'inode_utilization',
+              'message': 'Inode utilization failed or was skipped'
+            }]
+          }}
+      when: fs_inode_result.rc | default(-1) != 0
+
+    - name: Record inode utilization threshold violations
+      ansible.builtin.set_fact:
+        filesystem_issues: >-
+          {{
+            filesystem_issues +
+            [{
+              'check': 'inode_utilization',
+              'mount': item.mount,
+              'used_pct': item.used_pct,
+              'threshold_pct': fs_max_inode_pct | int
+            }]
+          }}
+      loop: "{{ filesystem_inodes }}"
+      loop_control:
+        label: "{{ item.mount }}"
+      when: item.status == 'FAIL'
+
+    # =====================================================
+    # 09. MEMORY AVAILABILITY
+    # =====================================================
+
+    - name: Collect memory and swap information
+      ansible.builtin.slurp:
+        src: /proc/meminfo
+      register: meminfo_result
+
+    - name: Decode memory information
+      ansible.builtin.set_fact:
+        meminfo_text: "{{ meminfo_result.content | b64decode }}"
+
+    - name: Extract memory and swap values
+      ansible.builtin.set_fact:
+        memory_total_kb: >-
+          {{
+            meminfo_text
+            | regex_findall('(?m)^MemTotal:\s+(\d+)')
+            | first | int
+          }}
+        memory_available_kb: >-
+          {{
+            meminfo_text
+            | regex_findall('(?m)^MemAvailable:\s+(\d+)')
+            | first | int
+          }}
+        swap_total_kb: >-
+          {{
+            meminfo_text
+            | regex_findall('(?m)^SwapTotal:\s+(\d+)')
+            | first | int
+          }}
+        swap_free_kb: >-
+          {{
+            meminfo_text
+            | regex_findall('(?m)^SwapFree:\s+(\d+)')
+            | first | int
+          }}
+
+    - name: Prepare memory availability results
+      ansible.builtin.set_fact:
+        memory_usage:
+          total_mb: "{{ ((memory_total_kb | int) / 1024) | int }}"
+          available_mb: >-
+            {{ ((memory_available_kb | int) / 1024) | int }}
+          used_mb: >-
+            {{
+              (((memory_total_kb | int) -
+              (memory_available_kb | int)) / 1024) | int
+            }}
+          minimum_available_mb: "{{ memory_min_available_mb | int }}"
+          status: >-
+            {{
+              'PASS'
+              if (memory_available_kb | int)
+                 >= ((memory_min_available_mb | int) * 1024)
+              else 'WARNING'
+            }}
+
+    - name: Record low memory warning
+      ansible.builtin.set_fact:
+        resource_warnings: >-
+          {{
+            resource_warnings +
+            [{
+              'check': 'memory_availability',
+              'available_mb': memory_usage.available_mb,
+              'minimum_mb': memory_min_available_mb | int
+            }]
+          }}
+      when: memory_usage.status == 'WARNING'
+
+    # =====================================================
+    # 10. SWAP UTILIZATION
+    # =====================================================
+
+    - name: Calculate swap utilization percentage
+      ansible.builtin.set_fact:
+        swap_used_pct: >-
+          {{
+            (
+              (
+                (swap_total_kb | int) -
+                (swap_free_kb | int)
+              ) * 100 / (swap_total_kb | int)
+            ) | round(2)
+            if (swap_total_kb | int) > 0
+            else 0
+          }}
+
+    - name: Prepare swap utilization results
+      ansible.builtin.set_fact:
+        swap_usage:
+          enabled: "{{ (swap_total_kb | int) > 0 }}"
+          total_mb: "{{ ((swap_total_kb | int) / 1024) | int }}"
+          free_mb: "{{ ((swap_free_kb | int) / 1024) | int }}"
+          used_mb: >-
+            {{
+              (((swap_total_kb | int) -
+              (swap_free_kb | int)) / 1024) | int
+            }}
+          used_pct: "{{ swap_used_pct | float }}"
+          threshold_pct: "{{ swap_max_used_pct | int }}"
+          status: >-
+            {{
+              'NOT_APPLICABLE'
+              if (swap_total_kb | int) == 0
+              else (
+                'WARNING'
+                if (swap_used_pct | float) > (swap_max_used_pct | int)
+                else 'PASS'
+              )
+            }}
+
+    - name: Record high swap utilization warning
+      ansible.builtin.set_fact:
+        resource_warnings: >-
+          {{
+            resource_warnings +
+            [{
+              'check': 'swap_utilization',
+              'used_pct': swap_used_pct | float,
+              'threshold_pct': swap_max_used_pct | int
+            }]
+          }}
+      when: swap_usage.status == 'WARNING'
+
+    # =====================================================
+    # 11. BLOCK DEVICE INFORMATION
+    # =====================================================
+
+    - name: Collect block device information
+      ansible.builtin.command:
+        argv:
+          - timeout
+          - "-k"
+          - "5"
+          - "{{ fs_timeout | string }}"
+          - lsblk
+          - "-J"
+          - "-b"
+          - "-o"
+          - "NAME,KNAME,TYPE,SIZE,FSTYPE,MOUNTPOINT,UUID"
+      register: block_device_result
+      changed_when: false
+      failed_when: false
+
+    - name: Convert block device information to structured data
+      ansible.builtin.set_fact:
+        block_devices: >-
+          {{
+            (block_device_result.stdout | from_json)
+            .blockdevices | default([])
+          }}
+      when: block_device_result.rc | default(-1) == 0
+
+    - name: Record block device collection failure
+      ansible.builtin.set_fact:
+        filesystem_issues: >-
+          {{
+            filesystem_issues +
+            [{
+              'check': 'block_devices',
+              'message': 'Unable to collect block device information'
+            }]
+          }}
+      when: block_device_result.rc | default(-1) != 0
+
+    # =====================================================
+    # 12. PREPARE STRUCTURED REPORT
+    # =====================================================
+
+    - name: Prepare filesystem and resource validation report
+      ansible.builtin.set_fact:
+        filesystem_resource_check:
+
+          hostname: "{{ ansible_facts.hostname }}"
+          check_phase: "{{ check_phase }}"
+
+          filesystem_checks:
+
+            df_health:
+              responsive: "{{ df_health.rc | default(-1) == 0 }}"
+              timed_out: "{{ df_health.rc | default(-1) in [124, 137] }}"
+              rc: "{{ df_health.rc | default(-1) }}"
+              status: >-
+                {{
+                  'PASS'
+                  if df_health.rc | default(-1) == 0
+                  else 'FAIL'
+                }}
+
+            network_mounts:
+              total: "{{ network_mounts | length }}"
+              unresponsive_count: "{{ unresponsive_mounts | length }}"
+              unresponsive_mounts: "{{ unresponsive_mounts }}"
+              mounts: "{{ network_mounts }}"
+              status: >-
+                {{
+                  'UNKNOWN'
+                  if active_mount_result.rc | default(-1) != 0
+                  else (
+                    'FAIL'
+                    if unresponsive_mounts | length > 0
+                    else 'PASS'
+                  )
+                }}
+
+            persistent_mounts:
+              total: "{{ persistent_mounts | length }}"
+              required_count: "{{ required_mounts | length }}"
+              active_count: "{{ active_mounts | length }}"
+              missing_count: "{{ missing_mounts | length }}"
+              configured_mounts: "{{ persistent_mounts }}"
+              active_mounts: "{{ active_mounts }}"
+              missing_mounts: "{{ missing_mounts }}"
+              status: >-
+                {{
+                  'UNKNOWN'
+                  if (fstab_result.rc | default(-1) != 0 or
+                      active_mount_result.rc | default(-1) != 0)
+                  else (
+                    'FAIL'
+                    if missing_mounts | length > 0
+                    else 'PASS'
+                  )
+                }}
+
+            utilization:
+              threshold_pct: "{{ fs_max_used_pct | int }}"
+              collection_rc: "{{ fs_usage_result.rc | default(-1) }}"
+              filesystems: "{{ filesystem_usage }}"
+
+            minimum_free_space:
+              paths: "{{ filesystem_free_space }}"
+
+            inode_utilization:
+              threshold_pct: "{{ fs_max_inode_pct | int }}"
+              collection_rc: "{{ fs_inode_result.rc | default(-1) }}"
+              filesystems: "{{ filesystem_inodes }}"
+
+          resource_checks:
+
+            memory: "{{ memory_usage }}"
+
+            swap: "{{ swap_usage }}"
+
+            block_devices:
+              collection_rc: "{{ block_device_result.rc | default(-1) }}"
+              devices: "{{ block_devices }}"
+
+          filesystem_resource_summary:
+
+            issue_count: "{{ filesystem_issues | length }}"
+            warning_count: "{{ resource_warnings | length }}"
+
+            issues: "{{ filesystem_issues }}"
+            warnings: "{{ resource_warnings }}"
+
+            overall_status: >-
+              {{
+                'FAIL'
+                if filesystem_issues | length > 0
+                else (
+                  'WARNING'
+                  if resource_warnings | length > 0
+                  else 'PASS'
+                )
+              }}
+
+    # =====================================================
+    # 13. SAVE JSON REPORT
+    # =====================================================
+
+    - name: Create report directory
+      ansible.builtin.file:
+        path: "{{ report_path }}/{{ check_phase }}check/filesystem_resource"
+        state: directory
+        mode: "0700"
+      delegate_to: localhost
+      become: false
+      run_once: true
+
+    - name: Save filesystem and resource JSON report
+      ansible.builtin.copy:
+        content: "{{ filesystem_resource_check | to_nice_json }}"
+        dest: >-
+          {{ report_path }}/{{ check_phase }}check/filesystem_resource/{{ inventory_hostname }}.json
+        mode: "0600"
+      delegate_to: localhost
+      become: false
+
+    - name: Display filesystem and resource summary
+      ansible.builtin.debug:
+        var: filesystem_resource_check.filesystem_resource_summary
+
+    # =====================================================
+    # 14. FINAL VALIDATION
+    # =====================================================
+
+    - name: Validate filesystem and resource readiness
+      ansible.builtin.assert:
+        that:
+          - filesystem_issues | length == 0
+        success_msg: >-
+          {{ inventory_hostname }} -
+          Filesystem and resource validation completed.
+          Status:
+          {{ filesystem_resource_check.filesystem_resource_summary.overall_status }}
+        fail_msg: >-
+          {{ inventory_hostname }} -
+          Filesystem validation failed.
+          Issues: {{ filesystem_issues | to_json }}

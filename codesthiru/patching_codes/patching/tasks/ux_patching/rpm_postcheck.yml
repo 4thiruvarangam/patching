@@ -1,0 +1,653 @@
+---
+# =====================================================
+# Load Database Configuration
+# =====================================================
+
+- name: Load database configuration
+  ansible.builtin.include_vars:
+    file: "{{ playbook_dir }}/vars/database_details.yml"
+  no_log: true
+
+
+# =====================================================
+# Initialize RPM Post Check Variables
+# =====================================================
+
+- name: Initialize RPM postcheck variables
+  ansible.builtin.set_fact:
+    rpm_postcheck_validation_status: false
+    rpm_postcheck_error: ""
+    precheck_rpm_list: []
+    rpm_postcheck_results: []
+    total_rpms_checked: 0
+    total_rpms_upgraded: 0
+    total_rpms_unchanged: 0
+    total_rpms_downgraded: 0
+    total_rpms_missing: 0
+    total_rpms_failed: 0
+
+
+# =====================================================
+# RPM Post Check Validation
+# =====================================================
+
+- name: Perform RPM postcheck validation
+  block:
+
+    # =================================================
+    # Retrieve Pre Check RPM Details from Oracle
+    # =================================================
+
+    - name: Retrieve precheck RPM details from Oracle
+      opitzconsulting.ansible_oracle.oracle_sql:
+        hostname: "{{ db_host }}"
+        port: "{{ db_port }}"
+        service_name: "{{ db_service }}"
+        user: "{{ db_user }}"
+        password: "{{ db_password }}"
+
+        sql: >-
+          SELECT PACKAGE, PACKAGE_BEFORE_VERSION
+          FROM ANSIBLE_DEV.DMZ_SERVERS_PATCHING
+          WHERE SERVER_NAME =
+          '{{ inventory_hostname | replace("'", "''") }}'
+          AND APPLICATION_NAME =
+          '{{ application_name | replace("'", "''") }}'
+          AND ENVIRONMENT =
+          '{{ application_env | replace("'", "''") }}'
+          AND CHANGE_REQUEST_ID =
+          '{{ change_request_id | replace("'", "''") }}'
+          AND CURRENT_STAGE IN ('Pre Check', 'Post Check')
+          AND PRECHECK_STATUS = 'Success'
+          AND PACKAGE IS NOT NULL
+          AND PACKAGE_BEFORE_VERSION IS NOT NULL
+          AND CHECKPOINT_DETAIL LIKE 'RPM Upgrade - %'
+          ORDER BY PACKAGE
+
+      delegate_to: localhost
+      become: false
+      register: oracle_precheck_rpms
+      changed_when: false
+      no_log: true
+
+
+    # =================================================
+    # Display Oracle Query Response
+    # =================================================
+
+    - name: Display Oracle query response type
+      ansible.builtin.debug:
+        msg: "{{ oracle_precheck_rpms.msg | type_debug }}"
+
+
+    - name: Display Oracle query response
+      ansible.builtin.debug:
+        var: oracle_precheck_rpms.msg
+
+
+    # =================================================
+    # Validate Oracle Query Response
+    # =================================================
+
+    - name: Validate Oracle query response
+      ansible.builtin.assert:
+        that:
+          - oracle_precheck_rpms.msg is defined
+          - oracle_precheck_rpms.msg is not string
+          - oracle_precheck_rpms.msg is not mapping
+          - oracle_precheck_rpms.msg is sequence
+        fail_msg: >-
+          Oracle query did not return a valid RPM record list.
+
+
+    - name: Validate individual RPM records
+      ansible.builtin.assert:
+        that:
+          - item is sequence
+          - item is not string
+          - item is not mapping
+          - item | length == 2
+          - item[0] is string
+          - item[1] is string
+          - item[0] is match('^[^|]+\.[^|]+$')
+          - item[1] | trim | length > 0
+        fail_msg: >-
+          Invalid RPM record format returned from Oracle.
+      loop: "{{ oracle_precheck_rpms.msg }}"
+
+
+    # =================================================
+    # Prepare RPM List
+    # =================================================
+
+    - name: Prepare precheck RPM list
+      ansible.builtin.set_fact:
+        precheck_rpm_list: >-
+          {{
+            oracle_precheck_rpms.msg
+            | map('join', '|')
+            | unique
+            | list
+          }}
+
+
+    - name: Validate RPM records are available
+      ansible.builtin.assert:
+        that:
+          - precheck_rpm_list | length > 0
+        fail_msg: >-
+          No precheck RPM records found for this server
+          and change request.
+
+
+    - name: Display precheck RPM list
+      ansible.builtin.debug:
+        var: precheck_rpm_list
+
+
+    - name: Display total RPMs to validate
+      ansible.builtin.debug:
+        msg: >-
+          Server: {{ inventory_hostname }},
+          Total RPMs to validate:
+          {{ precheck_rpm_list | length }}
+
+
+    # =================================================
+    # Validate Python RPM Library
+    # =================================================
+
+    - name: Check Python RPM library availability
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/python3
+          - "-c"
+          - "import rpm"
+      register: rpm_python_check
+      changed_when: false
+
+
+    # =================================================
+    # Query and Compare RPM Versions
+    # =================================================
+
+    - name: Compare precheck and postcheck RPM versions
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/python3
+          - "-c"
+          - |
+            import rpm
+            import json
+            import sys
+
+            def parse_evr(value):
+                value = value.strip()
+
+                if ":" in value:
+                    epoch, version_release = value.split(":", 1)
+                else:
+                    epoch = "0"
+                    version_release = value
+
+                version, release = version_release.rsplit("-", 1)
+
+                return (epoch, version, release)
+
+
+            def format_evr(value):
+                return "{}:{}-{}".format(
+                    value[0],
+                    value[1],
+                    value[2]
+                )
+
+
+            def latest_evr(versions):
+                latest = versions[0]
+
+                for version in versions[1:]:
+                    if rpm.labelCompare(version, latest) > 0:
+                        latest = version
+
+                return latest
+
+
+            precheck_records = json.loads(sys.argv[1])
+
+            ts = rpm.TransactionSet()
+
+            results = []
+
+            for record in precheck_records:
+
+                package, before_version = record.split("|", 1)
+
+                package_name, package_arch = package.rsplit(".", 1)
+
+                before_versions = [
+                    parse_evr(value)
+                    for value in before_version.split(",")
+                    if value.strip()
+                ]
+
+                before_evr = latest_evr(before_versions)
+
+                installed_versions = []
+
+                for header in ts.dbMatch("name", package_name):
+
+                    if header["arch"] != package_arch:
+                        continue
+
+                    installed_versions.append((
+                        str(header["epoch"] or 0),
+                        str(header["version"]),
+                        str(header["release"])
+                    ))
+
+                if not installed_versions:
+
+                    after_version = None
+                    upgrade_status = "Missing"
+                    postcheck_status = "Failed"
+
+                else:
+
+                    after_evr = latest_evr(installed_versions)
+
+                    after_version = format_evr(after_evr)
+
+                    comparison = rpm.labelCompare(
+                        after_evr,
+                        before_evr
+                    )
+
+                    if comparison > 0:
+
+                        upgrade_status = "Upgraded"
+                        postcheck_status = "Success"
+
+                    elif comparison < 0:
+
+                        upgrade_status = "Downgraded"
+                        postcheck_status = "Failed"
+
+                    else:
+
+                        upgrade_status = "Unchanged"
+                        postcheck_status = "Failed"
+
+                results.append({
+                    "package": package,
+                    "before_version": before_version,
+                    "after_version": after_version,
+                    "upgrade_status": upgrade_status,
+                    "postcheck_status": postcheck_status
+                })
+
+            print(json.dumps(results))
+
+          - "{{ precheck_rpm_list | to_json }}"
+
+      register: rpm_comparison_result
+      changed_when: false
+      become: true
+
+
+    # =================================================
+    # Prepare RPM Comparison Results
+    # =================================================
+
+    - name: Prepare RPM postcheck results
+      ansible.builtin.set_fact:
+        rpm_postcheck_results: >-
+          {{
+            rpm_comparison_result.stdout
+            | from_json
+          }}
+
+
+    - name: Validate RPM comparison result count
+      ansible.builtin.assert:
+        that:
+          - rpm_postcheck_results | length ==
+            precheck_rpm_list | length
+        fail_msg: >-
+          RPM comparison result count does not match
+          the precheck RPM record count.
+
+
+    - name: Display RPM comparison results
+      ansible.builtin.debug:
+        var: rpm_postcheck_results
+
+
+    # =================================================
+    # Update Existing RPM Records in Oracle
+    # =================================================
+
+    - name: Update RPM postcheck details in Oracle
+      opitzconsulting.ansible_oracle.oracle_sql:
+        hostname: "{{ db_host }}"
+        port: "{{ db_port }}"
+        service_name: "{{ db_service }}"
+        user: "{{ db_user }}"
+        password: "{{ db_password }}"
+
+        sql: |-
+          BEGIN /* Update RPM postcheck details */
+
+            UPDATE ANSIBLE_DEV.DMZ_SERVERS_PATCHING
+
+            SET
+                LAST_CHECKED_TIME = SYSTIMESTAMP,
+
+                CURRENT_STAGE = 'Post Check',
+
+                PACKAGE_AFTER_VERSION =
+                {% if item.after_version is none %}
+                    NULL,
+                {% else %}
+                    '{{ item.after_version | replace("'", "''") }}',
+                {% endif %}
+
+                POSTCHECK_STATUS =
+                    '{{ item.postcheck_status }}',
+
+                REMARKS =
+                    'RPM Upgrade Status: {{ item.upgrade_status }}'
+
+            WHERE SERVER_NAME =
+                '{{ inventory_hostname | replace("'", "''") }}'
+
+              AND APPLICATION_NAME =
+                '{{ application_name | replace("'", "''") }}'
+
+              AND ENVIRONMENT =
+                '{{ application_env | replace("'", "''") }}'
+
+              AND CHANGE_REQUEST_ID =
+                '{{ change_request_id | replace("'", "''") }}'
+
+              AND CHECKPOINT_DETAIL =
+                'RPM Upgrade - {{ item.package | replace("'", "''") }}'
+
+              AND PACKAGE =
+                '{{ item.package | replace("'", "''") }}'
+
+              AND PACKAGE_BEFORE_VERSION =
+                '{{ item.before_version | replace("'", "''") }}'
+
+              AND CURRENT_STAGE IN ('Pre Check', 'Post Check');
+
+            IF SQL%ROWCOUNT <> 1 THEN
+                RAISE_APPLICATION_ERROR(
+                    -20010,
+                    'Expected exactly one RPM record to be updated'
+                );
+            END IF;
+
+          END;
+
+      delegate_to: localhost
+      become: false
+      loop: "{{ rpm_postcheck_results }}"
+      register: rpm_postcheck_database_result
+      no_log: true
+
+      loop_control:
+        label: "{{ item.package }}"
+
+
+    # =================================================
+    # Calculate RPM Post Check Summary
+    # =================================================
+
+    - name: Calculate RPM postcheck summary
+      ansible.builtin.set_fact:
+
+        total_rpms_checked: >-
+          {{
+            rpm_postcheck_results | length
+          }}
+
+        total_rpms_upgraded: >-
+          {{
+            rpm_postcheck_results
+            | selectattr('upgrade_status', 'equalto', 'Upgraded')
+            | list
+            | length
+          }}
+
+        total_rpms_unchanged: >-
+          {{
+            rpm_postcheck_results
+            | selectattr('upgrade_status', 'equalto', 'Unchanged')
+            | list
+            | length
+          }}
+
+        total_rpms_downgraded: >-
+          {{
+            rpm_postcheck_results
+            | selectattr('upgrade_status', 'equalto', 'Downgraded')
+            | list
+            | length
+          }}
+
+        total_rpms_missing: >-
+          {{
+            rpm_postcheck_results
+            | selectattr('upgrade_status', 'equalto', 'Missing')
+            | list
+            | length
+          }}
+
+        total_rpms_failed: >-
+          {{
+            rpm_postcheck_results
+            | selectattr('postcheck_status', 'equalto', 'Failed')
+            | list
+            | length
+          }}
+
+
+    # =================================================
+    # Set Overall RPM Post Check Status
+    # =================================================
+
+    - name: Set overall RPM postcheck status
+      ansible.builtin.set_fact:
+        rpm_postcheck_validation_status: >-
+          {{
+            total_rpms_failed | int == 0
+          }}
+
+        rpm_postcheck_error: >-
+          {{
+            'All RPM packages upgraded successfully'
+            if total_rpms_failed | int == 0
+            else
+            'RPM validation failed. Unchanged: '
+            ~ (total_rpms_unchanged | string)
+            ~ ', Downgraded: '
+            ~ (total_rpms_downgraded | string)
+            ~ ', Missing: '
+            ~ (total_rpms_missing | string)
+          }}
+
+
+  # ===================================================
+  # Handle RPM Post Check Execution Failure
+  # ===================================================
+
+  rescue:
+
+    - name: Set RPM postcheck execution failure
+      ansible.builtin.set_fact:
+        rpm_postcheck_validation_status: false
+
+        rpm_postcheck_error: >-
+          Failed task: {{ ansible_failed_task.name }}.
+          {{
+            ansible_failed_result.msg | default('Unknown error')
+            if not (ansible_failed_task.no_log | default(false) | bool)
+            else
+            'Oracle database operation failed. Verify database configuration and connectivity.'
+          }}
+
+
+    - name: Display RPM postcheck execution failure
+      ansible.builtin.debug:
+        msg: "{{ rpm_postcheck_error }}"
+
+
+# =====================================================
+# Update Overall RPM Post Check Status in Oracle
+# =====================================================
+
+- name: Update overall RPM postcheck validation in Oracle
+  opitzconsulting.ansible_oracle.oracle_sql:
+    hostname: "{{ db_host }}"
+    port: "{{ db_port }}"
+    service_name: "{{ db_service }}"
+    user: "{{ db_user }}"
+    password: "{{ db_password }}"
+
+    sql: |-
+      MERGE INTO ANSIBLE_DEV.DMZ_SERVERS_PATCHING target
+
+      USING (
+          SELECT
+              '{{ application_name | replace("'", "''") }}'
+                  AS application_name,
+
+              '{{ inventory_hostname | replace("'", "''") }}'
+                  AS server_name,
+
+              '{{ application_env | replace("'", "''") }}'
+                  AS environment,
+
+              '{{ change_request_id | replace("'", "''") }}'
+                  AS change_request_id,
+
+              'RPM Post Check Validation'
+                  AS checkpoint_detail,
+
+              '{{
+                  "Success"
+                  if rpm_postcheck_validation_status | bool
+                  else "Failed"
+              }}'
+                  AS postcheck_status,
+
+              '{{ rpm_postcheck_error[:900] | replace("'", "''") }}'
+                  AS remarks
+
+          FROM dual
+      ) source
+
+      ON (
+          target.server_name = source.server_name
+
+          AND target.change_request_id =
+              source.change_request_id
+
+          AND target.checkpoint_detail =
+              source.checkpoint_detail
+      )
+
+      WHEN MATCHED THEN
+          UPDATE SET
+              target.last_checked_time = SYSTIMESTAMP,
+
+              target.current_stage = 'Post Check',
+
+              target.postcheck_status =
+                  source.postcheck_status,
+
+              target.remarks =
+                  source.remarks
+
+      WHEN NOT MATCHED THEN
+          INSERT (
+              application_name,
+              server_name,
+              environment,
+              change_request_id,
+              current_stage,
+              checkpoint_detail,
+              precheck_status,
+              postcheck_status,
+              remarks
+          )
+
+          VALUES (
+              source.application_name,
+              source.server_name,
+              source.environment,
+              source.change_request_id,
+              'Post Check',
+              source.checkpoint_detail,
+              'Not Applicable',
+              source.postcheck_status,
+              source.remarks
+          )
+
+  delegate_to: localhost
+  become: false
+  register: rpm_summary_database_result
+  no_log: true
+  ignore_errors: true
+
+
+# =====================================================
+# Handle Database Logging Failure
+# =====================================================
+
+- name: Display database logging failure
+  ansible.builtin.debug:
+    msg: >-
+      WARNING: Unable to update the overall RPM postcheck
+      validation status in Oracle.
+  when: rpm_summary_database_result is failed
+
+
+- name: Set validation failure when database logging fails
+  ansible.builtin.set_fact:
+    rpm_postcheck_validation_status: false
+    rpm_postcheck_error: >-
+      {{ rpm_postcheck_error }}.
+      Unable to update RPM postcheck summary in Oracle.
+  when: rpm_summary_database_result is failed
+
+
+# =====================================================
+# Display Final RPM Post Check Summary
+# =====================================================
+
+- name: Display RPM postcheck summary
+  ansible.builtin.debug:
+    msg:
+      - "Server: {{ inventory_hostname }}"
+      - "Application: {{ application_name }}"
+      - "Environment: {{ application_env }}"
+      - "Change Request: {{ change_request_id }}"
+      - "Current Stage: Post Check"
+      - "Total RPMs Checked: {{ total_rpms_checked }}"
+      - "Total RPMs Upgraded: {{ total_rpms_upgraded }}"
+      - "Total RPMs Unchanged: {{ total_rpms_unchanged }}"
+      - "Total RPMs Downgraded: {{ total_rpms_downgraded }}"
+      - "Total RPMs Missing: {{ total_rpms_missing }}"
+      - "Total RPMs Failed: {{ total_rpms_failed }}"
+
+      - >-
+        RPM Post Check Status:
+        {{
+          'Success'
+          if rpm_postcheck_validation_status | bool
+          else 'Failed'
+        }}
+
+      - "Remarks: {{ rpm_postcheck_error }}"

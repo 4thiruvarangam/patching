@@ -1,0 +1,6 @@
+[hosts]
+server1.example.com cmdb_env=Production
+server2.example.com cmdb_env=Production
+server3.example.com cmdb_env=NonProduction
+otherhost.example.com cmdb_env=Production
+localhost.example.com cmdb_env=Development

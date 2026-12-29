@@ -1,0 +1,32 @@
+{
+  "users": [
+    {
+      "name": "thiru",
+      "role": "admin",
+      "department": "devops",
+      "environment": "prod",
+      "active": true
+    },
+    {
+      "name": "pavi",
+      "role": "readonly",
+      "department": "cloud",
+      "environment": "dev",
+      "active": true
+    },
+    {
+      "name": "john",
+      "role": "admin",
+      "department": "linux",
+      "environment": "prod",
+      "active": false
+    },
+    {
+      "name": "david",
+      "role": "readonly",
+      "department": "devops",
+      "environment": "qa",
+      "active": true
+    }
+  ]
+}

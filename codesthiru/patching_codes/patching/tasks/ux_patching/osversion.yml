@@ -1,0 +1,78 @@
+---
+# Include after tasks/os_detection.yml. The existing database handler maps
+# validation_checkpoint to CHECKPOINT_DETAIL and validation_message to REMARKS.
+
+- name: Collect OS name and version on Unix hosts
+  ansible.builtin.setup:
+    gather_subset:
+      - "!all"
+      - "!min"
+      - distribution
+    filter:
+      - ansible_distribution
+      - ansible_distribution_version
+  become: false
+  register: os_details_unix
+  changed_when: false
+  failed_when: false
+  ignore_unreachable: true
+  when: detected_os_type | default('Unsupported') == 'Unix'
+
+- name: Select current Unix results or reuse Windows setup from OS detection
+  ansible.builtin.set_fact:
+    os_details_result: >-
+      {{ (windows_os_facts | default({})) if detected_os_type | default('') == 'Windows'
+         else (os_details_unix | default({})) if detected_os_type | default('') == 'Unix'
+         else {'msg': 'Missing or unsupported OS type. Check os_detection.yml'} }}
+
+- name: Extract distribution name and release
+  ansible.builtin.set_fact:
+    detected_os_name: >-
+      {{ release_facts.get('ansible_distribution') | default('', true) | string | trim }}
+    detected_os_version: >-
+      {{ release_facts.get('ansible_distribution_version') | default('', true) | string | trim }}
+    os_details_error: "{{ os_details_result.msg | default('Requested fact unavailable', true) }}"
+  vars:
+    release_facts: >-
+      {{ {} if os_details_result.get('unreachable', false) or os_details_result.get('failed', false)
+         else os_details_result.get('ansible_facts', {}) | default({}, true) }}
+
+- name: Validate OS fields independently
+  ansible.builtin.set_fact:
+    os_name_valid: "{{ detected_os_name | lower not in ['', 'unknown', 'n/a', 'none'] }}"
+    os_version_valid: "{{ detected_os_version | lower not in ['', 'unknown', 'n/a', 'none'] }}"
+
+# Checkpoint 1 - OS Name
+- name: Record OS name in Oracle
+  ansible.builtin.include_tasks:
+    file: "{{ playbook_dir }}/tasks/handle_precheck_failure.yml"
+  vars:
+    validation_checkpoint: "OS Name"
+    validation_checkpoint_detail: ""
+    validation_status: "{{ 'Success' if os_name_valid else 'Failed' }}"
+    validation_message: >-
+      {{ detected_os_name if os_name_valid
+         else 'ERROR - Unable to retrieve OS name | ' ~ os_details_error }}
+    validation_stop_on_failure: false
+
+# Checkpoint 2 - OS Version
+- name: Record OS version in Oracle
+  ansible.builtin.include_tasks:
+    file: "{{ playbook_dir }}/tasks/handle_precheck_failure.yml"
+  vars:
+    validation_checkpoint: "OS Version"
+    validation_checkpoint_detail: ""
+    validation_status: "{{ 'Success' if os_version_valid else 'Failed' }}"
+    validation_message: >-
+      {{ detected_os_version if os_version_valid
+         else 'ERROR - Unable to retrieve OS version | ' ~ os_details_error }}
+    validation_stop_on_failure: false
+
+- name: Display OS validation summary
+  ansible.builtin.debug:
+    msg:
+      - "Server: {{ inventory_hostname }}"
+      - "OS Family: {{ detected_os_family | default('Unknown') }}"
+      - "OS Name: {{ detected_os_name if os_name_valid else 'Unavailable' }}"
+      - "OS Version: {{ detected_os_version if os_version_valid else 'Unavailable' }}"
+      - "Validation: {{ 'Healthy' if os_name_valid and os_version_valid else 'Unhealthy' }}"

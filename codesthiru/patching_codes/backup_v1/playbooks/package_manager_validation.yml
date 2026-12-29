@@ -1,0 +1,1076 @@
+---
+- name: Package manager and patching infrastructure validation
+  hosts: localhost
+  gather_facts: false
+  become: true
+
+  vars:
+
+    check_phase: pre
+
+    report_base_path: /var/tmp/patching_reports
+    report_path: "{{ report_base_path }}/{{ run_id }}"
+
+    supported_os:
+      - RedHat
+      - SLES
+      - Debian
+
+    command_timeout: 60
+    repository_timeout: 300
+
+    # Update with approved registration servers
+    expected_registration_servers:
+      RedHat:
+        - satellite.example.com
+      SLES:
+        - susemanager.example.com
+
+    # Update with approved repository filenames
+    allowed_repository_files:
+      RedHat:
+        - redhat.repo
+      SLES:
+        - susemanager.repo
+
+    # Enable after confirming approved repository files
+    enforce_repository_allowlist: false
+
+    package_manager_processes: >-
+      yum|dnf|dnf5|zypper|rpm|rpmdb|apt|apt-get|dpkg|packagekitd
+
+    block_pending_reboot: false
+
+  environment:
+    LANG: C
+    LC_ALL: C
+
+  tasks:
+
+    # =====================================================
+    # 00. INITIALIZATION
+    # =====================================================
+
+    - name: Validate input parameters
+      ansible.builtin.assert:
+        that:
+          - check_phase in ['pre', 'post']
+          - run_id is defined
+          - (run_id | default('')) is match('^[A-Za-z0-9_-]+$')
+        fail_msg: "Provide a valid check_phase and run_id"
+
+    - name: Gather minimum system facts
+      ansible.builtin.setup:
+        gather_subset:
+          - "!all"
+          - "!min"
+          - distribution
+          - platform
+          - pkg_mgr
+
+    - name: Validate supported operating system
+      ansible.builtin.assert:
+        that:
+          - ansible_facts.distribution in supported_os
+        fail_msg: >-
+          Unsupported OS: {{ ansible_facts.distribution }}
+
+    - name: Initialize validation variables
+      ansible.builtin.set_fact:
+        package_issues: []
+        package_warnings: []
+        package_results: {}
+        registration_servers: []
+        unauthorized_repo_files: []
+        repository_files: []
+
+        is_rhel: >-
+          {{ ansible_facts.distribution == 'RedHat' }}
+
+        is_suse: >-
+          {{ ansible_facts.distribution == 'SLES' }}
+
+    - name: Identify package manager
+      ansible.builtin.set_fact:
+        package_manager: >-
+          {{
+            'zypper'
+            if is_suse | bool
+            else (
+              'yum'
+              if ansible_facts.distribution_major_version | int <= 7
+              else 'dnf'
+            )
+          }}
+
+        repository_directory: >-
+          {{
+            '/etc/zypp/repos.d'
+            if is_suse | bool
+            else '/etc/yum.repos.d'
+          }}
+
+    # =====================================================
+    # 01. PACKAGE MANAGER LOCK / PROCESS CHECK
+    # =====================================================
+
+    - name: Check active package manager processes
+      ansible.builtin.command:
+        argv:
+          - timeout
+          - "{{ command_timeout | string }}"
+          - pgrep
+          - "-a"
+          - "-x"
+          - "{{ package_manager_processes }}"
+      register: package_lock_result
+      changed_when: false
+      failed_when: false
+
+    - name: Determine package manager readiness
+      ansible.builtin.set_fact:
+        package_manager_ready: >-
+          {{ package_lock_result.rc | default(-1) == 1 }}
+
+    - name: Prepare package manager lock results
+      ansible.builtin.set_fact:
+        package_results: >-
+          {{
+            package_results | combine({
+              'package_manager_lock': {
+                'rc': package_lock_result.rc | default(-1),
+                'active_processes':
+                  package_lock_result.stdout_lines | default([]),
+                'status':
+                  'PASS'
+                  if package_manager_ready | bool
+                  else 'FAIL'
+              }
+            })
+          }}
+
+    - name: Record package manager lock issue
+      ansible.builtin.set_fact:
+        package_issues: >-
+          {{
+            package_issues +
+            [{
+              'check': 'package_manager_lock',
+              'message':
+                'Package manager processes detected or check failed'
+            }]
+          }}
+      when: not (package_manager_ready | bool)
+
+    # =====================================================
+    # 02. RPM DATABASE INTEGRITY
+    # =====================================================
+
+    - name: Verify RPM database integrity
+      ansible.builtin.command:
+        argv:
+          - timeout
+          - "-k"
+          - "5"
+          - "{{ command_timeout | string }}"
+          - rpm
+          - "--verifydb"
+      register: rpm_database_result
+      changed_when: false
+      failed_when: false
+      when: package_manager_ready | bool
+
+    - name: Determine RPM database readiness
+      ansible.builtin.set_fact:
+        rpm_database_ready: >-
+          {{ rpm_database_result.rc | default(-1) == 0 }}
+
+    - name: Prepare RPM database results
+      ansible.builtin.set_fact:
+        package_results: >-
+          {{
+            package_results | combine({
+              'rpm_database': {
+                'rc': rpm_database_result.rc | default(-1),
+                'error': rpm_database_result.stderr | default(''),
+                'status':
+                  'SKIPPED'
+                  if rpm_database_result.skipped | default(false)
+                  else (
+                    'PASS'
+                    if rpm_database_ready | bool
+                    else 'FAIL'
+                  )
+              }
+            })
+          }}
+
+    - name: Record RPM database issue
+      ansible.builtin.set_fact:
+        package_issues: >-
+          {{
+            package_issues +
+            [{
+              'check': 'rpm_database',
+              'message': 'RPM database verification failed'
+            }]
+          }}
+      when:
+        - package_manager_ready | bool
+        - not (rpm_database_ready | bool)
+
+    # =====================================================
+    # 03. RHEL SATELLITE REGISTRATION
+    # =====================================================
+
+    - name: Validate RHEL registration identity
+      ansible.builtin.command:
+        argv:
+          - timeout
+          - "{{ command_timeout | string }}"
+          - subscription-manager
+          - identity
+      register: rhel_registration_result
+      changed_when: false
+      failed_when: false
+      when: is_rhel | bool
+
+    - name: Read RHSM configuration
+      ansible.builtin.slurp:
+        src: /etc/rhsm/rhsm.conf
+      register: rhsm_config_result
+      failed_when: false
+      when: is_rhel | bool
+
+    - name: Extract configured RHEL registration server
+      ansible.builtin.set_fact:
+        registration_servers: >-
+          {{
+            rhsm_config_result.content
+            | b64decode
+            | regex_findall(
+                '(?m)^\s*hostname\s*=\s*([^\s#;]+)'
+              )
+            | unique
+            | list
+          }}
+      when:
+        - is_rhel | bool
+        - rhsm_config_result.content is defined
+
+    # =====================================================
+    # 04. SUSE MANAGER REGISTRATION CONFIGURATION
+    # =====================================================
+
+    - name: Read effective SUSE Salt master configuration
+      ansible.builtin.command:
+        argv:
+          - timeout
+          - "{{ command_timeout | string }}"
+          - salt-call
+          - "--local"
+          - "--out=json"
+          - "--log-level=quiet"
+          - config.get
+          - master
+      register: suse_registration_result
+      changed_when: false
+      failed_when: false
+      when: is_suse | bool
+
+    - name: Extract configured SUSE registration server
+      when:
+        - is_suse | bool
+        - suse_registration_result.rc | default(-1) == 0
+      block:
+
+        - name: Parse effective Salt configuration
+          ansible.builtin.set_fact:
+            salt_master_value: >-
+              {{
+                (suse_registration_result.stdout | from_json)
+                .local | default('')
+              }}
+
+        - name: Normalize configured Salt master list
+          ansible.builtin.set_fact:
+            registration_servers: >-
+              {{
+                [salt_master_value]
+                if salt_master_value is string
+                else salt_master_value | list
+              }}
+
+      rescue:
+
+        - name: Record Salt configuration parsing failure
+          ansible.builtin.set_fact:
+            package_issues: >-
+              {{
+                package_issues +
+                [{
+                  'check': 'suse_registration',
+                  'message': 'Unable to parse Salt master configuration'
+                }]
+              }}
+
+    # =====================================================
+    # 05. EXPECTED REGISTRATION SERVER VALIDATION
+    # =====================================================
+
+    - name: Normalize registration server names
+      ansible.builtin.set_fact:
+        registration_servers: >-
+          {{
+            registration_servers
+            | map('trim')
+            | map('lower')
+            | reject('equalto', '')
+            | unique
+            | list
+          }}
+
+        expected_servers: >-
+          {{
+            expected_registration_servers
+            [ansible_facts.distribution]
+            | map('lower')
+            | list
+          }}
+
+    - name: Determine registration status
+      ansible.builtin.set_fact:
+        registration_ok: >-
+          {{
+            (
+              rhel_registration_result.rc | default(-1) == 0
+            )
+            if is_rhel | bool
+            else (
+              suse_registration_result.rc | default(-1) == 0
+              and registration_servers | length > 0
+            )
+          }}
+
+        registration_server_ok: >-
+          {{
+            registration_servers | length > 0
+            and
+            (
+              registration_servers
+              | difference(expected_servers)
+              | length == 0
+            )
+          }}
+
+    - name: Prepare registration results
+      ansible.builtin.set_fact:
+        package_results: >-
+          {{
+            package_results | combine({
+              'registration': {
+                'type':
+                  'RHEL Satellite'
+                  if is_rhel | bool
+                  else 'SUSE Manager',
+                'validation_method':
+                  'subscription-manager identity'
+                  if is_rhel | bool
+                  else 'Salt master configuration',
+                'configured_servers': registration_servers,
+                'expected_servers': expected_servers,
+                'registration_ok': registration_ok | bool,
+                'expected_server_ok': registration_server_ok | bool,
+                'status':
+                  'PASS'
+                  if (
+                    registration_ok | bool
+                    and registration_server_ok | bool
+                  )
+                  else 'FAIL'
+              }
+            })
+          }}
+
+    - name: Record registration validation issue
+      ansible.builtin.set_fact:
+        package_issues: >-
+          {{
+            package_issues +
+            [{
+              'check': 'registration',
+              'message': 'Registration validation failed'
+            }]
+          }}
+      when: not (registration_ok | bool)
+
+    - name: Record registration server mismatch
+      ansible.builtin.set_fact:
+        package_issues: >-
+          {{
+            package_issues +
+            [{
+              'check': 'registration_server',
+              'configured': registration_servers,
+              'expected': expected_servers,
+              'message': 'Unexpected registration server'
+            }]
+          }}
+      when: not (registration_server_ok | bool)
+
+    # =====================================================
+    # 06. REPOSITORY CONFIGURATION
+    # =====================================================
+
+    - name: Collect enabled repository configuration
+      ansible.builtin.command:
+        argv: >-
+          {{
+            [
+              'timeout', '-k', '5',
+              repository_timeout | string
+            ]
+            +
+            (
+              ['zypper', '--non-interactive', 'lr', '-E', '-u']
+              if is_suse | bool
+              else [package_manager, 'repolist', 'enabled']
+            )
+          }}
+      register: repository_list_result
+      changed_when: false
+      failed_when: false
+      when:
+        - package_manager_ready | bool
+        - rpm_database_ready | bool
+
+    # =====================================================
+    # 07. UNAUTHORIZED REPOSITORY FILES
+    # =====================================================
+
+    - name: Find configured repository files
+      ansible.builtin.find:
+        paths: "{{ repository_directory }}"
+        patterns:
+          - "*.repo"
+        file_type: any
+        recurse: false
+      register: repository_file_result
+      failed_when: false
+
+    - name: Extract repository filenames
+      ansible.builtin.set_fact:
+        repository_files: >-
+          {{
+            repository_file_result.files | default([])
+            | map(attribute='path')
+            | map('basename')
+            | sort
+            | list
+          }}
+
+    - name: Identify unauthorized repository files
+      ansible.builtin.set_fact:
+        unauthorized_repo_files: >-
+          {{
+            repository_files
+            | difference(
+                allowed_repository_files
+                [ansible_facts.distribution]
+              )
+            | sort
+          }}
+
+        repository_file_scan_ok: >-
+          {{
+            repository_file_result.files is defined
+            and
+            (
+              repository_file_result.skipped_paths
+              | default({})
+              | length == 0
+            )
+            and
+            not (
+              repository_file_result.msg
+              | default('')
+              | length > 0
+            )
+          }}
+
+    - name: Record repository file collection issue
+      ansible.builtin.set_fact:
+        package_issues: >-
+          {{
+            package_issues +
+            [{
+              'check': 'repository_files',
+              'message': 'Repository directory scan failed'
+            }]
+          }}
+      when: not (repository_file_scan_ok | bool)
+
+    - name: Record unauthorized repository files
+      ansible.builtin.set_fact:
+        package_issues: >-
+          {{
+            package_issues +
+            [{
+              'check': 'unauthorized_repository_files',
+              'files': unauthorized_repo_files
+            }]
+          }}
+      when:
+        - enforce_repository_allowlist | bool
+        - unauthorized_repo_files | length > 0
+
+    - name: Record unapproved repository file warning
+      ansible.builtin.set_fact:
+        package_warnings: >-
+          {{
+            package_warnings +
+            [{
+              'check': 'unauthorized_repository_files',
+              'files': unauthorized_repo_files
+            }]
+          }}
+      when:
+        - not (enforce_repository_allowlist | bool)
+        - unauthorized_repo_files | length > 0
+
+    - name: Determine repository listing status
+      ansible.builtin.set_fact:
+        repository_list_ok: >-
+          {{
+            repository_list_result.rc | default(-1) == 0
+            and
+            repository_list_result.stdout | default('') | trim | length > 0
+            and
+            not (
+              repository_list_result.stdout | default('')
+              is search(
+                '(?im)^\s*(no repositories|no enabled repositories|repolist:\s*0\s*$)'
+              )
+            )
+          }}
+
+    - name: Record repository configuration issue
+      ansible.builtin.set_fact:
+        package_issues: >-
+          {{
+            package_issues +
+            [{
+              'check': 'repository_configuration',
+              'message': 'Repository listing failed or no enabled repositories found'
+            }]
+          }}
+      when:
+        - package_manager_ready | bool
+        - rpm_database_ready | bool
+        - not (repository_list_ok | bool)
+
+    # =====================================================
+    # 08. REPOSITORY CONNECTIVITY
+    # =====================================================
+
+    - name: Determine whether repository operations are safe
+      ansible.builtin.set_fact:
+        repository_operations_allowed: >-
+          {{
+            package_manager_ready | bool
+            and rpm_database_ready | bool
+            and registration_ok | bool
+            and registration_server_ok | bool
+            and repository_list_ok | bool
+            and repository_file_scan_ok | bool
+            and (
+              not (enforce_repository_allowlist | bool)
+              or unauthorized_repo_files | length == 0
+            )
+          }}
+
+    - name: Refresh repository metadata
+      ansible.builtin.command:
+        argv: >-
+          {{
+            [
+              'timeout', '-k', '5',
+              repository_timeout | string
+            ]
+            +
+            (
+              ['zypper', '--non-interactive', 'refresh', '--force']
+              if is_suse | bool
+              else (
+                [
+                  'dnf',
+                  '--refresh',
+                  '--setopt=*.skip_if_unavailable=False',
+                  'makecache'
+                ]
+                if package_manager == 'dnf'
+                else [
+                  'yum',
+                  '--setopt=*.skip_if_unavailable=False',
+                  '--setopt=metadata_expire=0',
+                  'makecache'
+                ]
+              )
+            )
+          }}
+      register: repository_refresh_result
+      changed_when: false
+      failed_when: false
+      when: repository_operations_allowed | bool
+
+    - name: Determine repository connectivity status
+      ansible.builtin.set_fact:
+        repository_refresh_ok: >-
+          {{ repository_refresh_result.rc | default(-1) == 0 }}
+
+    - name: Record repository connectivity issue
+      ansible.builtin.set_fact:
+        package_issues: >-
+          {{
+            package_issues +
+            [{
+              'check': 'repository_connectivity',
+              'message': 'Repository metadata refresh failed',
+              'rc': repository_refresh_result.rc | default(-1)
+            }]
+          }}
+      when:
+        - repository_operations_allowed | bool
+        - not (repository_refresh_ok | bool)
+
+    # =====================================================
+    # 09. PACKAGE DEPENDENCY CONSISTENCY
+    # =====================================================
+
+    - name: Validate package dependency consistency
+      ansible.builtin.command:
+        argv: >-
+          {{
+            [
+              'timeout', '-k', '5',
+              repository_timeout | string
+            ]
+            +
+            (
+              [
+                'zypper', '--non-interactive',
+                '--no-refresh', 'verify', '--dry-run'
+              ]
+              if is_suse | bool
+              else [package_manager, 'check']
+            )
+          }}
+      register: dependency_result
+      changed_when: false
+      failed_when: false
+      when:
+        - repository_operations_allowed | bool
+        - repository_refresh_ok | bool
+
+    - name: Determine package dependency status
+      ansible.builtin.set_fact:
+        dependencies_ok: >-
+          {{
+            dependency_result.rc | default(-1) == 0
+            and
+            not (
+              is_suse | bool
+              and
+              dependency_result.stdout | default('')
+              is search(
+                '(?im)^\s*The following.*(packages?|patterns?).*(installed|removed|downgraded|upgraded|reinstalled)'
+              )
+            )
+          }}
+
+    - name: Record package dependency issue
+      ansible.builtin.set_fact:
+        package_issues: >-
+          {{
+            package_issues +
+            [{
+              'check': 'package_dependencies',
+              'message': 'Package dependency verification failed or changes proposed'
+            }]
+          }}
+      when:
+        - repository_operations_allowed | bool
+        - repository_refresh_ok | bool
+        - not (dependencies_ok | bool)
+
+    # =====================================================
+    # 10. AVAILABLE PATCHES
+    # =====================================================
+
+    - name: Check available package updates and patches
+      ansible.builtin.command:
+        argv: >-
+          {{
+            [
+              'timeout', '-k', '5',
+              repository_timeout | string
+            ]
+            +
+            (
+              [
+                'zypper', '--non-interactive',
+                '--no-refresh', 'list-patches'
+              ]
+              if is_suse | bool
+              else [package_manager, 'check-update']
+            )
+          }}
+      register: available_patches_result
+      changed_when: false
+      failed_when: false
+      when:
+        - repository_operations_allowed | bool
+        - repository_refresh_ok | bool
+
+    - name: Determine patch collection status
+      ansible.builtin.set_fact:
+        patch_collection_ok: >-
+          {{
+            available_patches_result.rc | default(-1)
+            in (
+              [0, 100, 101]
+              if is_suse | bool
+              else [0, 100]
+            )
+          }}
+
+    - name: Record patch collection issue
+      ansible.builtin.set_fact:
+        package_issues: >-
+          {{
+            package_issues +
+            [{
+              'check': 'available_patches',
+              'message': 'Unable to collect available updates'
+            }]
+          }}
+      when:
+        - repository_operations_allowed | bool
+        - repository_refresh_ok | bool
+        - not (patch_collection_ok | bool)
+
+    # =====================================================
+    # 11. PENDING REBOOT VALIDATION
+    # =====================================================
+
+    - name: Check pending reboot requirement
+      ansible.builtin.command:
+        argv: >-
+          {{
+            [
+              'timeout', '-k', '5',
+              command_timeout | string
+            ]
+            +
+            (
+              ['zypper', '--non-interactive', 'needs-rebooting']
+              if is_suse | bool
+              else ['needs-restarting', '-r']
+            )
+          }}
+      register: pending_reboot_result
+      changed_when: false
+      failed_when: false
+      when:
+        - package_manager_ready | bool
+        - rpm_database_ready | bool
+
+    - name: Determine reboot requirement
+      ansible.builtin.set_fact:
+        reboot_required: >-
+          {{
+            pending_reboot_result.rc | default(-1)
+            == (102 if is_suse | bool else 1)
+          }}
+
+        reboot_check_ok: >-
+          {{
+            pending_reboot_result.rc | default(-1)
+            in ([0, 102] if is_suse | bool else [0, 1])
+          }}
+
+    - name: Record pending reboot warning
+      ansible.builtin.set_fact:
+        package_warnings: >-
+          {{
+            package_warnings +
+            [{
+              'check': 'pending_reboot',
+              'message': 'System reboot is required'
+            }]
+          }}
+      when:
+        - reboot_required | bool
+        - not (block_pending_reboot | bool)
+
+    - name: Record blocking pending reboot issue
+      ansible.builtin.set_fact:
+        package_issues: >-
+          {{
+            package_issues +
+            [{
+              'check': 'pending_reboot',
+              'message': 'Pending reboot must be resolved'
+            }]
+          }}
+      when:
+        - reboot_required | bool
+        - block_pending_reboot | bool
+
+    - name: Record unavailable reboot validation
+      ansible.builtin.set_fact:
+        package_warnings: >-
+          {{
+            package_warnings +
+            [{
+              'check': 'pending_reboot',
+              'message': 'Unable to determine reboot requirement'
+            }]
+          }}
+      when:
+        - package_manager_ready | bool
+        - rpm_database_ready | bool
+        - not (reboot_check_ok | bool)
+
+    # =====================================================
+    # 12. PREPARE STRUCTURED RESULTS
+    # =====================================================
+
+    - name: Prepare repository validation results
+      ansible.builtin.set_fact:
+        repository_checks:
+
+          configuration:
+            rc: "{{ repository_list_result.rc | default(-1) }}"
+            repositories: >-
+              {{ repository_list_result.stdout_lines | default([]) }}
+            status: >-
+              {{
+                'SKIPPED'
+                if repository_list_result.skipped | default(false)
+                else (
+                  'PASS'
+                  if repository_list_ok | bool
+                  else 'FAIL'
+                )
+              }}
+
+          repository_files:
+            directory: "{{ repository_directory }}"
+            configured_files: "{{ repository_files }}"
+            approved_files: >-
+              {{
+                allowed_repository_files
+                [ansible_facts.distribution]
+              }}
+            unauthorized_files: "{{ unauthorized_repo_files }}"
+            enforcement_enabled: >-
+              {{ enforce_repository_allowlist | bool }}
+            status: >-
+              {{
+                'FAIL'
+                if not (repository_file_scan_ok | bool)
+                else (
+                  'PASS'
+                  if unauthorized_repo_files | length == 0
+                  else (
+                    'FAIL'
+                    if enforce_repository_allowlist | bool
+                    else 'WARNING'
+                  )
+                )
+              }}
+
+          connectivity:
+            rc: "{{ repository_refresh_result.rc | default(-1) }}"
+            output: >-
+              {{ repository_refresh_result.stdout_lines | default([]) }}
+            error: >-
+              {{ repository_refresh_result.stderr | default('') }}
+            status: >-
+              {{
+                'SKIPPED'
+                if repository_refresh_result.skipped | default(false)
+                else (
+                  'PASS'
+                  if repository_refresh_ok | bool
+                  else 'FAIL'
+                )
+              }}
+
+    - name: Prepare package dependency and patch results
+      ansible.builtin.set_fact:
+        package_results: >-
+          {{
+            package_results | combine({
+
+              'package_dependencies': {
+                'rc': dependency_result.rc | default(-1),
+                'output': dependency_result.stdout_lines | default([]),
+                'error': dependency_result.stderr | default(''),
+                'status':
+                  'SKIPPED'
+                  if dependency_result.skipped | default(false)
+                  else (
+                    'PASS'
+                    if dependencies_ok | bool
+                    else 'FAIL'
+                  )
+              },
+
+              'available_patches': {
+                'rc': available_patches_result.rc | default(-1),
+                'output':
+                  available_patches_result.stdout_lines | default([]),
+                'status':
+                  'SKIPPED'
+                  if available_patches_result.skipped | default(false)
+                  else (
+                    'PASS'
+                    if patch_collection_ok | bool
+                    else 'FAIL'
+                  )
+              },
+
+              'pending_reboot': {
+                'rc': pending_reboot_result.rc | default(-1),
+                'required':
+                  (reboot_required | bool)
+                  if reboot_check_ok | bool
+                  else none,
+                'output':
+                  pending_reboot_result.stdout_lines | default([]),
+                'status':
+                  'SKIPPED'
+                  if pending_reboot_result.skipped | default(false)
+                  else (
+                    'UNKNOWN'
+                    if not (reboot_check_ok | bool)
+                    else (
+                      'FAIL'
+                      if (
+                        reboot_required | bool
+                        and block_pending_reboot | bool
+                      )
+                      else (
+                        'WARNING'
+                        if reboot_required | bool
+                        else 'PASS'
+                      )
+                    )
+                  )
+              }
+
+            })
+          }}
+
+    # =====================================================
+    # 13. GENERATE FINAL REPORT
+    # =====================================================
+
+    - name: Prepare package manager validation report
+      ansible.builtin.set_fact:
+        package_manager_check:
+
+          hostname: "{{ ansible_facts.hostname }}"
+          check_phase: "{{ check_phase }}"
+
+          package_manager_checks:
+
+            os_distribution: "{{ ansible_facts.distribution }}"
+            os_version: "{{ ansible_facts.distribution_version }}"
+            package_manager: "{{ package_manager }}"
+
+            package_manager_lock: >-
+              {{ package_results.package_manager_lock }}
+
+            rpm_database: >-
+              {{ package_results.rpm_database }}
+
+            package_dependencies: >-
+              {{ package_results.package_dependencies }}
+
+            available_patches: >-
+              {{ package_results.available_patches }}
+
+            pending_reboot: >-
+              {{ package_results.pending_reboot }}
+
+          registration_checks: >-
+            {{ package_results.registration }}
+
+          repository_checks: "{{ repository_checks }}"
+
+          package_manager_summary:
+
+            issue_count: "{{ package_issues | length }}"
+            warning_count: "{{ package_warnings | length }}"
+
+            issues: "{{ package_issues }}"
+            warnings: "{{ package_warnings }}"
+
+            overall_status: >-
+              {{
+                'FAIL'
+                if package_issues | length > 0
+                else (
+                  'WARNING'
+                  if package_warnings | length > 0
+                  else 'PASS'
+                )
+              }}
+
+    # =====================================================
+    # 14. SAVE JSON REPORT
+    # =====================================================
+
+    - name: Create package manager report directory
+      ansible.builtin.file:
+        path: >-
+          {{ report_path }}/{{ check_phase }}check/package_manager
+        state: directory
+        mode: "0700"
+      delegate_to: localhost
+      become: false
+      run_once: true
+
+    - name: Save package manager JSON report
+      ansible.builtin.copy:
+        content: "{{ package_manager_check | to_nice_json }}"
+        dest: >-
+          {{ report_path }}/{{ check_phase }}check/package_manager/{{ inventory_hostname }}.json
+        mode: "0600"
+      delegate_to: localhost
+      become: false
+
+    - name: Display package manager validation summary
+      ansible.builtin.debug:
+        var: package_manager_check.package_manager_summary
+
+    # =====================================================
+    # 15. FINAL VALIDATION
+    # =====================================================
+
+    - name: Validate package manager readiness
+      ansible.builtin.assert:
+        that:
+          - package_issues | length == 0
+        success_msg: >-
+          {{ inventory_hostname }} -
+          Package manager validation completed.
+          Status:
+          {{ package_manager_check.package_manager_summary.overall_status }}
+        fail_msg: >-
+          {{ inventory_hostname }} -
+          Package manager validation failed.
+          Issues: {{ package_issues | to_json }}

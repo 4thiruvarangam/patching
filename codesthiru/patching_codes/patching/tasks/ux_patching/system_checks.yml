@@ -1,0 +1,128 @@
+---
+- name: Initialize system validation status
+  ansible.builtin.set_fact:
+    uptime_validation_status: false
+    kernel_validation_status: false
+    system_validation_status: "Pending"
+
+# =====================================================
+# Uptime Check
+# =====================================================
+
+- name: Collect system boot time
+  ansible.builtin.command:
+    argv:
+      - uptime
+      - -s
+  environment:
+    LC_ALL: C
+  register: uptime_check
+  changed_when: false
+  failed_when: false
+  ignore_unreachable: true
+
+- name: Set uptime validation status
+  ansible.builtin.set_fact:
+    uptime_validation_status: >-
+      {{
+        not (uptime_check is unreachable)
+        and not (uptime_check is failed)
+        and (uptime_check.rc | default(1) | int == 0)
+        and (uptime_check.stdout | default('') | trim is match('^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}$'))
+      }}
+
+- name: Display system boot time
+  ansible.builtin.debug:
+    msg:
+      - "Server: {{ inventory_hostname }}"
+      - "system boot time: {{ uptime_check.stdout | default('Unavailable', true) }}"
+      - "Status: {{ 'Success' if uptime_validation_status | bool else 'Failed' }}"
+
+- name: Update uptime status in database
+  ansible.builtin.include_tasks:
+    file: "{{ playbook_dir }}/tasks/handle_precheck_failure.yml"
+  vars:
+    validation_checkpoint: "Uptime Check"
+    validation_checkpoint_detail: ""
+    validation_status: "{{ 'Success' if uptime_validation_status | bool else 'Failed' }}"
+    validation_message: >-
+      {{
+        'system boot ' ~ (uptime_check.stdout | trim)[:16]
+        if uptime_validation_status | bool
+        else 'ERROR - Unable to retrieve system boot time | '
+        ~ (uptime_check.stderr | default(uptime_check.msg | default('Unknown error'), true))
+      }}
+    validation_stop_on_failure: false
+
+# =====================================================
+# Kernel Version Check
+# =====================================================
+
+- name: Collect kernel version
+  ansible.builtin.command:
+    argv:
+      - uname
+      - -r
+  environment:
+    LC_ALL: C
+  register: kernel_check
+  changed_when: false
+  failed_when: false
+  ignore_unreachable: true
+
+- name: Set kernel validation status
+  ansible.builtin.set_fact:
+    kernel_validation_status: >-
+      {{
+        not (kernel_check is unreachable)
+        and not (kernel_check is failed)
+        and (kernel_check.rc | default(1) | int == 0)
+        and (kernel_check.stdout | default('') | trim | length > 0)
+      }}
+
+- name: Display kernel version
+  ansible.builtin.debug:
+    msg:
+      - "Server: {{ inventory_hostname }}"
+      - "kernel version: {{ kernel_check.stdout | default('Unavailable', true) }}"
+      - "Status: {{ 'Success' if kernel_validation_status | bool else 'Failed' }}"
+
+- name: Update kernel status in database
+  ansible.builtin.include_tasks:
+    file: "{{ playbook_dir }}/tasks/handle_precheck_failure.yml"
+  vars:
+    validation_checkpoint: "Kernel Version Check"
+    validation_checkpoint_detail: ""
+    validation_status: "{{ 'Success' if kernel_validation_status | bool else 'Failed' }}"
+    validation_message: >-
+      {{
+        kernel_check.stdout | trim
+        if kernel_validation_status | bool
+        else 'ERROR - Unable to retrieve kernel version | '
+        ~ (kernel_check.stderr | default(kernel_check.msg | default('Unknown error'), true))
+      }}
+    validation_stop_on_failure: false
+
+# =====================================================
+# Overall system validation
+# =====================================================
+
+- name: Set overall system validation status
+  ansible.builtin.set_fact:
+    system_validation_status: >-
+      {{
+        'Healthy'
+        if (uptime_validation_status | bool) and (kernel_validation_status | bool)
+        else 'Unhealthy'
+      }}
+
+- name: Display overall system validation summary
+  ansible.builtin.debug:
+    msg:
+      - "Server: {{ inventory_hostname }}"
+      - "System Boot Time: {{ uptime_check.stdout | default('Unavailable', true) }}"
+      - "Kernel Version: {{ kernel_check.stdout | default('Unavailable', true) }}"
+      - "Uptime Check: {{ 'Success' if uptime_validation_status | bool else 'Failed' }}"
+      - "Kernel Version Check: {{ 'Success' if kernel_validation_status | bool else 'Failed' }}"
+      - "System Validation: {{ system_validation_status }}"
+      - "Proceeding to next precheck validation"

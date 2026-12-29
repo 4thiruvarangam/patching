@@ -1,0 +1,7 @@
+---
+db_host: "34.134.137.6"
+db_port: 1526
+db_service: "ansible_report"
+db_user: "ansible_dev"
+db_password: "welcome123"
+db_schema: "ANSIBLE_DEV"

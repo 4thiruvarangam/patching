@@ -1,0 +1,164 @@
+---
+# =====================================================
+# Load Database Configuration
+# =====================================================
+
+- name: Load database configuration
+  ansible.builtin.include_vars:
+    file: "{{ playbook_dir }}/vars/database_details.yml"
+  no_log: true
+
+
+# =====================================================
+# Prepare Patching Status Information
+# =====================================================
+
+- name: Set patching status information
+  ansible.builtin.set_fact:
+    patching_data:
+      application_name: "{{ application_name }}"
+      server_name: "{{ inventory_hostname }}"
+      environment: "{{ application_env }}"
+      change_request_id: "{{ change_request_id }}"
+      current_stage: "{{ db_current_stage }}"
+      patching_status: "{{ db_patching_status }}"
+      checkpoint_detail: "{{ db_checkpoint_detail | default('') }}"
+      remarks: "{{ db_remarks }}"
+      precheck_status: "{{ db_precheck_status }}"
+      postcheck_status: "Pending"
+
+
+# =====================================================
+# Prepare PostgreSQL UPSERT Query
+# =====================================================
+
+- name: Set insert or update patching query
+  ansible.builtin.set_fact:
+    insert_patching_query: |
+      INSERT INTO public.dmz_servers_patching AS existing (
+
+          application_name,
+          server_name,
+          environment,
+          change_request_id,
+          current_stage,
+          patching_status,
+          checkpoint_detail,
+          remarks,
+          precheck_status,
+          postcheck_status,
+          precheck_time,
+          last_checked_time
+
+      )
+
+      VALUES (
+
+          %(application_name)s,
+          %(server_name)s,
+          %(environment)s,
+          %(change_request_id)s,
+          %(current_stage)s,
+          %(patching_status)s,
+          %(checkpoint_detail)s,
+          %(remarks)s,
+          %(precheck_status)s,
+          %(postcheck_status)s,
+          CURRENT_TIMESTAMP,
+          CURRENT_TIMESTAMP
+
+      )
+
+      ON CONFLICT (
+          server_name,
+          change_request_id,
+          patching_status,
+          checkpoint_detail
+      )
+
+      DO UPDATE SET
+
+          application_name = EXCLUDED.application_name,
+          environment = EXCLUDED.environment,
+          current_stage = EXCLUDED.current_stage,
+          remarks = EXCLUDED.remarks,
+          precheck_status = EXCLUDED.precheck_status,
+          precheck_time = CURRENT_TIMESTAMP,
+          last_checked_time = CURRENT_TIMESTAMP
+
+      WHERE
+
+          existing.precheck_status
+              IS DISTINCT FROM EXCLUDED.precheck_status
+
+          OR existing.remarks
+              IS DISTINCT FROM EXCLUDED.remarks
+
+      RETURNING id;
+
+
+# =====================================================
+# Execute PostgreSQL UPSERT
+# =====================================================
+
+- name: Insert or update patching status in PostgreSQL
+  community.postgresql.postgresql_query:
+    login_host: "{{ db_host }}"
+    login_port: "{{ db_port }}"
+    login_db: "{{ db_name }}"
+    login_user: "{{ db_user }}"
+    login_password: "{{ db_password }}"
+    ssl_mode: require
+    query: "{{ insert_patching_query }}"
+    named_args: "{{ patching_data }}"
+  delegate_to: localhost
+  connection: local
+  become: false
+  register: database_update
+  changed_when: database_update.rowcount | int > 0
+  no_log: true
+  vars:
+    ansible_python_interpreter: "{{ ansible_playbook_python }}"
+
+
+# =====================================================
+# Validate Database Operation
+# =====================================================
+
+- name: Validate database operation
+  ansible.builtin.assert:
+    that:
+      - database_update.rowcount | int in [0, 1]
+    fail_msg: >-
+      ERROR - Unexpected database operation result
+      for {{ inventory_hostname }}
+    success_msg: "Database operation completed successfully"
+
+
+# =====================================================
+# Capture Patching Record ID
+# =====================================================
+
+- name: Capture patching record ID
+  ansible.builtin.set_fact:
+    patching_id: "{{ database_update.query_result[0].id }}"
+  when: database_update.rowcount | int == 1
+
+
+# =====================================================
+# Display Database Update Status
+# =====================================================
+
+- name: Display database update status
+  ansible.builtin.debug:
+    msg:
+      - "Server: {{ inventory_hostname }}"
+      - "Change Request: {{ change_request_id }}"
+      - "Checkpoint: {{ db_patching_status }}"
+      - "Precheck Status: {{ db_precheck_status }}"
+      - >-
+        Database Operation: {{
+          'Inserted or Updated'
+          if (database_update.rowcount | int) == 1
+          else 'No Change - Existing Status Retained'
+        }}

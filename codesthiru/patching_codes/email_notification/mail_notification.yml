@@ -1,0 +1,136 @@
+---
+- name: Send monitoring and application email notifications
+  hosts: localhost
+  connection: local
+  gather_facts: false
+
+  vars_files:
+    - "{{ playbook_dir }}/vars/app_details.yml"
+
+  tasks:
+
+    - name: Validate required input parameters
+      ansible.builtin.assert:
+        that:
+          - application_name is defined
+          - application_env is defined
+          - notification_type is defined
+        fail_msg: "Required input parameters are missing"
+
+    - name: Validate application and notification type
+      ansible.builtin.assert:
+        that:
+          - application_name in applications
+          - >
+            notification_type in monitoring_notifications or
+            notification_type in application_notifications
+        fail_msg: "Invalid application name or notification type"
+
+    - name: Validate application environment
+      ansible.builtin.assert:
+        that:
+          - application_env in applications[application_name].environments
+        fail_msg: "Application environment is not configured"
+
+    - name: Get application server details
+      ansible.builtin.set_fact:
+        application_servers: >-
+          {{
+            applications[application_name]
+            .environments[application_env].servers
+          }}
+
+    - name: Validate server list
+      ansible.builtin.assert:
+        that:
+          - application_servers | length > 0
+        fail_msg: "No servers configured for this application"
+
+    - name: Identify notification details
+      ansible.builtin.set_fact:
+        notification_details: >-
+          {{
+            monitoring_notifications[notification_type]
+            if notification_type in monitoring_notifications
+            else application_notifications[notification_type]
+          }}
+
+    - name: Identify email recipients and template
+      ansible.builtin.set_fact:
+        email_recipients: >-
+          {{
+            monitoring_team
+            if notification_type in monitoring_notifications
+            else (
+              applications[application_name].email_contacts
+              + monitoring_team
+            ) | unique | list
+          }}
+        email_template: >-
+          {{
+            'monitoring_email.html.j2'
+            if notification_type in monitoring_notifications
+            else 'application_email.html.j2'
+          }}
+
+        notification_subject: "{{ notification_details.subject }}"
+        notification_message: "{{ notification_details.message }}"
+
+    - name: Validate email recipients
+      ansible.builtin.assert:
+        that:
+          - email_recipients is defined
+          - email_recipients | length > 0
+        fail_msg: "No email recipients configured"
+
+    - name: Display selected notification details
+      ansible.builtin.debug:
+        msg:
+          - "Application: {{ application_name }}"
+          - "Environment: {{ application_env }}"
+          - "Notification: {{ notification_type }}"
+          - "Recipients: {{ email_recipients }}"
+          - "Template: {{ email_template }}"
+          - "Subject: {{ notification_subject }}"
+          - "Message: {{ notification_message }}"
+          - "Total servers: {{ application_servers | length }}"
+
+    - name: Generate HTML email content
+      ansible.builtin.set_fact:
+        email_body: >-
+          {{
+            lookup(
+              'ansible.builtin.template',
+              playbook_dir + '/templates/' + email_template
+            )
+          }}
+
+    - name: Send HTML email notification
+      community.general.mail:
+        host: "{{ smtp_host }}"
+        port: "{{ smtp_port }}"
+        secure: "{{ smtp_secure }}"
+        username: "{{ smtp_username }}"
+        password: "{{ lookup('ansible.builtin.env', 'SMTP_PASSWORD') }}"
+        sender: "{{ sender_email }}"
+        to: "{{ email_recipients }}"
+        subject: >-
+          {{ application_name }} |
+          {{ application_env }} |
+          {{ notification_subject }}
+        body: "{{ email_body }}"
+        subtype: html
+        charset: utf-8
+      no_log: true
+      register: email_result
+
+    - name: Display notification status
+      ansible.builtin.debug:
+        msg:
+          - "Email submitted successfully to SMTP server"
+          - "Application: {{ application_name }}"
+          - "Environment: {{ application_env }}"
+          - "Notification: {{ notification_type }}"
+          - "Recipients: {{ email_recipients }}"
+          - "Total servers: {{ application_servers | length }}"
+          - "Servers: {{ application_servers }}"

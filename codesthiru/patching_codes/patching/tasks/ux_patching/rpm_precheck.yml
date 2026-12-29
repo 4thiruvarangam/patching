@@ -1,0 +1,191 @@
+---
+- name: Load database configuration
+  ansible.builtin.include_vars:
+    file: "{{ playbook_dir }}/vars/database_details.yml"
+  no_log: true
+
+
+- name: List packages available for upgrade
+  ansible.builtin.command:
+    argv:
+      - dnf
+      - "-q"
+      - list
+      - "--upgrades"
+  environment:
+    LC_ALL: C
+    LANG: C
+  become: true
+  register: available_rpm_upgrades
+  changed_when: false
+  failed_when: available_rpm_upgrades.rc != 0
+
+
+- name: Extract package names and architecture
+  ansible.builtin.set_fact:
+    rpm_upgrade_packages: >-
+      {{
+        available_rpm_upgrades.stdout_lines
+        | select('match', '^\S+\.\S+\s+\S+\s+\S+\s*$')
+        | map('regex_replace', '\s+.*$', '')
+        | unique
+        | sort
+        | list
+      }}
+
+
+- name: Display packages available for upgrade
+  ansible.builtin.debug:
+    var: rpm_upgrade_packages
+
+
+- name: Display total packages available for upgrade
+  ansible.builtin.debug:
+    msg: >-
+      Server: {{ inventory_hostname }},
+      Total packages available for upgrade:
+      {{ rpm_upgrade_packages | length }}
+
+
+- name: Retrieve currently installed package versions
+  ansible.builtin.command:
+    argv:
+      - rpm
+      - "-q"
+      - "--queryformat"
+      - '%{EPOCHNUM}:%{VERSION}-%{RELEASE}\n'
+      - "{{ item }}"
+  loop: "{{ rpm_upgrade_packages }}"
+  register: installed_rpm_versions
+  changed_when: false
+  become: true
+  loop_control:
+    label: "{{ item }}"
+
+
+- name: Display existing package versions
+  ansible.builtin.debug:
+    msg:
+      - "Server: {{ inventory_hostname }}"
+      - "Package: {{ item.item }}"
+      - "Before Version: {{ item.stdout_lines | join(', ') }}"
+  loop: "{{ installed_rpm_versions.results }}"
+  loop_control:
+    label: "{{ item.item }}"
+
+
+- name: Validate package information length
+  ansible.builtin.assert:
+    that:
+      - item.item | length <= 255
+      - ('RPM Upgrade - ' ~ item.item) | length <= 255
+      - (item.stdout_lines | join(', ')) | length <= 255
+    fail_msg: "Package information exceeds database column size."
+  loop: "{{ installed_rpm_versions.results }}"
+  loop_control:
+    label: "{{ item.item }}"
+
+
+- name: Insert or update RPM precheck details in Oracle
+  opitzconsulting.ansible_oracle.oracle_sql:
+    hostname: "{{ db_host }}"
+    port: "{{ db_port }}"
+    service_name: "{{ db_service }}"
+    user: "{{ db_user }}"
+    password: "{{ db_password }}"
+
+    sql: |-
+      MERGE INTO dmz_servers_patching target
+
+      USING (
+          SELECT
+              '{{ application_name | replace("'", "''") }}'
+                  AS application_name,
+
+              '{{ inventory_hostname | replace("'", "''") }}'
+                  AS server_name,
+
+              '{{ application_env | replace("'", "''") }}'
+                  AS environment,
+
+              '{{ change_request_id | replace("'", "''") }}'
+                  AS change_request_id,
+
+              'Pre Check'
+                  AS current_stage,
+
+              'RPM Upgrade - {{ item.item | replace("'", "''") }}'
+                  AS checkpoint_detail,
+
+              '{{ item.item | replace("'", "''") }}'
+                  AS package,
+
+              '{{ item.stdout_lines | join(", ") | replace("'", "''") }}'
+                  AS package_before_version
+
+          FROM dual
+      ) source
+
+      ON (
+          target.server_name = source.server_name
+          AND target.change_request_id = source.change_request_id
+          AND target.checkpoint_detail = source.checkpoint_detail
+      )
+
+      WHEN MATCHED THEN
+          UPDATE SET
+              target.last_checked_time = SYSTIMESTAMP,
+              target.current_stage = source.current_stage,
+              target.package = source.package,
+              target.package_before_version =
+                  source.package_before_version,
+              target.precheck_status = 'Success',
+              target.remarks = 'Package available for upgrade'
+
+      WHEN NOT MATCHED THEN
+          INSERT (
+              application_name,
+              server_name,
+              environment,
+              change_request_id,
+              current_stage,
+              checkpoint_detail,
+              package,
+              package_before_version,
+              package_after_version,
+              precheck_status,
+              postcheck_status,
+              remarks
+          )
+
+          VALUES (
+              source.application_name,
+              source.server_name,
+              source.environment,
+              source.change_request_id,
+              source.current_stage,
+              source.checkpoint_detail,
+              source.package,
+              source.package_before_version,
+              NULL,
+              'Success',
+              'Pending',
+              'Package available for upgrade'
+          )
+
+  delegate_to: localhost
+  become: false
+  loop: "{{ installed_rpm_versions.results }}"
+  loop_control:
+    label: "{{ item.item }}"
+  register: rpm_database_result
+  no_log: true
+
+
+- name: Display RPM precheck completion status
+  ansible.builtin.debug:
+    msg:
+      - "Server: {{ inventory_hostname }}"
+      - "Current Stage: Pre Check"
+      - "Packages available for upgrade: {{ rpm_upgrade_packages | length }}"
+      - "RPM precheck completed successfully"
